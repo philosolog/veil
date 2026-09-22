@@ -1,0 +1,114 @@
+{
+  "name": "veil",
+  "displayName": "Veil",
+  "description": "Mask secret values only in files you explicitly include.",
+  "version": "0.1.0",
+  "publisher": "philosolog",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/philosolog/veil.git"
+  },
+  "engines": {
+    "vscode": "^1.96.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "secrets",
+    "privacy",
+    "mask",
+    "dotenv"
+  ],
+  "main": "./src/extension.js",
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "commands": [
+      {
+        "command": "veil.toggle",
+        "title": "Veil: Toggle Masking"
+      },
+      {
+        "command": "veil.rescan",
+        "title": "Veil: Rescan Visible Editors"
+      }
+    ],
+    "configuration": {
+      "title": "Veil",
+      "properties": {
+        "veil.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable Veil. Files still must match veil.files.include."
+        },
+        "veil.files.include": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Workspace-relative glob patterns to protect. Empty means no files."
+        },
+        "veil.files.exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Workspace-relative glob patterns that always remain visible. Exclusions take precedence."
+        },
+        "veil.keys.include": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "*KEY*",
+            "*SECRET*",
+            "*TOKEN*",
+            "*PASSWORD*",
+            "*PASSWD*",
+            "*CREDENTIAL*",
+            "*PRIVATE*",
+            "*DATABASE_URL*",
+            "*CONNECTION_STRING*"
+          ],
+          "description": "Case-insensitive wildcard patterns for keys to mask. Use * to mask every parsed value."
+        },
+        "veil.keys.exclude": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Case-insensitive wildcard patterns for keys that always remain visible."
+        },
+        "veil.mask.text": {
+          "type": "string",
+          "default": "••••••••",
+          "description": "Text shown after each visually hidden value."
+        },
+        "veil.hover.reveal": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show the real value on hover. Disabled by default for screen sharing."
+        },
+        "veil.statusBar.show": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show current Veil scope state in the status bar."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test",
+    "package": "npx --yes @vscode/vsce package --out veil-0.1.0.vsix"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^3.6.0"
+  }
+}
