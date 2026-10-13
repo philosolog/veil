@@ -6,8 +6,19 @@ const {
   findSecretRanges,
   isFileIncluded,
   matchesFilePattern,
-  matchesKey
+  matchesKey,
+  nextRevealedLines
 } = require('../src/core');
+
+test('click inside a secret reveals its line until the cursor leaves', () => {
+  const secrets = [{ start: 8, end: 13 }];
+  const clicked = nextRevealedLines(new Set(), [{ line: 0, offset: 13 }], secrets);
+  assert.deepEqual([...clicked], [0]);
+  assert.deepEqual([...nextRevealedLines(new Set(), [{ line: 0, offset: 2 }], secrets)], []);
+  assert.deepEqual([...nextRevealedLines(new Set(), [{ line: 0, offset: 10 }], [])], []);
+  assert.deepEqual([...nextRevealedLines(clicked, [{ line: 0, offset: 20 }], [])], [0]);
+  assert.deepEqual([...nextRevealedLines(clicked, [{ line: 1, offset: 30 }], [])], []);
+});
 
 test('empty include list protects no files', () => {
   assert.equal(isFileIncluded('.env', []), false);

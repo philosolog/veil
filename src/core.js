@@ -170,8 +170,17 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = []) {
   return ranges;
 }
 
+// A cursor placed inside a clickable secret reveals its line; a line stays revealed only while a cursor remains on it.
+function nextRevealedLines(previous, cursors, clickableSecrets) {
+  return new Set(cursors
+    .filter((cursor) => previous.has(cursor.line)
+      || clickableSecrets.some((secret) => cursor.offset >= secret.start && cursor.offset <= secret.end))
+    .map((cursor) => cursor.line));
+}
+
 module.exports = {
   findSecretRanges,
+  nextRevealedLines,
   isFileIncluded,
   matchesFilePattern,
   matchesKey,

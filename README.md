@@ -38,6 +38,8 @@ Patterns without a slash match a filename at any depth. Patterns with a slash ma
 
 Use `"veil.keys.include": ["*"]` to mask every parsed value in included files. Veil recognizes common dotenv, shell, properties, JSON, YAML, and TOML assignment forms.
 
+Click a masked value to reveal it for editing. It stays visible while the cursor remains on that line and is masked again when the cursor leaves or another editor takes focus. Keyboard navigation never reveals a value.
+
 The status bar always identifies whether the active file is protected or outside scope. Run `Veil: Toggle Masking` for a session-only toggle and `Veil: Rescan Visible Editors` after external changes.
 
 ## Install local VSIX

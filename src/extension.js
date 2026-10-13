@@ -1,12 +1,17 @@
 'use strict';
 
 const vscode = require('vscode');
-const { findSecretRanges, isFileIncluded } = require('./core');
+const { findSecretRanges, isFileIncluded, nextRevealedLines } = require('./core');
 
 let decorationType;
 let statusBar;
 let sessionEnabled = true;
+let revealed;
 const updateTimers = new Map();
+
+function revealedLinesFor(editor) {
+  return revealed && revealed.editor === editor ? revealed.lines : new Set();
+}
 
 function configuration() {
   const config = vscode.workspace.getConfiguration('veil');
@@ -94,7 +99,10 @@ function updateEditor(editor) {
     config.includeKeys,
     config.excludeKeys
   );
-  const decorations = secrets.map((secret) => {
+  const revealedLines = revealedLinesFor(editor);
+  const decorations = secrets.filter((secret) => (
+    !revealedLines.has(editor.document.positionAt(secret.start).line)
+  )).map((secret) => {
     const range = new vscode.Range(
       editor.document.positionAt(secret.start),
       editor.document.positionAt(secret.end)
@@ -132,6 +140,26 @@ function updateVisibleEditors() {
   }
 }
 
+function updateReveal(event) {
+  const editor = event.textEditor;
+  const document = editor.document;
+  const config = configuration();
+  // Only a mouse click reveals, so keyboard navigation cannot expose values during screen sharing.
+  const clicked = event.kind === vscode.TextEditorSelectionChangeKind.Mouse
+    && documentIsProtected(document, config);
+  const previous = revealedLinesFor(editor);
+  const lines = nextRevealedLines(
+    previous,
+    event.selections.map(({ active }) => ({ line: active.line, offset: document.offsetAt(active) })),
+    clicked ? findSecretRanges(document.getText(), config.includeKeys, config.excludeKeys) : []
+  );
+  if (lines.size === previous.size && [...lines].every((line) => previous.has(line))) {
+    return;
+  }
+  revealed = { editor, lines };
+  updateEditor(editor);
+}
+
 function scheduleUpdate(document) {
   const key = document.uri.toString();
   clearTimeout(updateTimers.get(key));
@@ -154,7 +182,13 @@ function activate(context) {
     updateVisibleEditors();
   }));
   context.subscriptions.push(vscode.commands.registerCommand('veil.rescan', updateVisibleEditors));
-  context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor(updateVisibleEditors));
+  context.subscriptions.push(vscode.window.onDidChangeActiveTextEditor((editor) => {
+    if (revealed && revealed.editor !== editor) {
+      revealed = undefined;
+    }
+    updateVisibleEditors();
+  }));
+  context.subscriptions.push(vscode.window.onDidChangeTextEditorSelection(updateReveal));
   context.subscriptions.push(vscode.window.onDidChangeVisibleTextEditors(updateVisibleEditors));
   context.subscriptions.push(vscode.workspace.onDidChangeTextDocument((event) => scheduleUpdate(event.document)));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((event) => {
