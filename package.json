@@ -105,10 +105,18 @@
     }
   },
   "scripts": {
-    "test": "node --test",
-    "package": "npx --yes @vscode/vsce package --out veil-0.1.0.vsix"
+    "test": "node --test \"test/**/*.test.js\"",
+    "test:integration": "node test/integration/runTest.js",
+    "package": "vsce package"
   },
   "devDependencies": {
+    "@vscode/test-electron": "^3.1.0",
     "@vscode/vsce": "^3.6.0"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    },
+    "virtualWorkspaces": false
   }
 }

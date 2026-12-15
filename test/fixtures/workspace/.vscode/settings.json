@@ -1,0 +1,4 @@
+{
+  "veil.files.include": ["**/.env", "**/.env.*"],
+  "veil.files.exclude": ["**/.env.example"]
+}
