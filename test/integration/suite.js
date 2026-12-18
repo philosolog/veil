@@ -35,6 +35,12 @@ async function run() {
     assert.equal(typeof api.hiddenCount, 'function');
   });
 
+  check('workspace trust matches the run (trusted or Restricted Mode)', async () => {
+    const expected = process.env.VEIL_EXPECT_TRUSTED;
+    assert.ok(expected === '0' || expected === '1', 'VEIL_EXPECT_TRUSTED is not set by runTest.js');
+    assert.equal(vscode.workspace.isTrusted, expected === '1');
+  });
+
   check('commands are registered', async () => {
     const commands = await vscode.commands.getCommands(true);
     assert.ok(commands.includes('veil.toggle'));
