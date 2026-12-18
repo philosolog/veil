@@ -56,10 +56,12 @@ Veil prevents accidental on-screen disclosure. Values remain in the file and can
 
 ## Develop
 
+Use Node.js 22 or newer.
+
 ```sh
 npm install
 npm test                  # unit tests and a headless activation smoke test
-npm run test:integration  # downloads VS Code into .vscode-test/ and runs the checks inside it
+npm run test:integration  # downloads VS Code into .vscode-test/ and runs the checks in a trusted and a Restricted Mode window
 npm run package           # writes veil-<version>.vsix
 ```
 
