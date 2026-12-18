@@ -48,6 +48,7 @@ function fakeVscode(settings) {
     selection: emitter(),
     visibleEditors: emitter(),
     documentChange: emitter(),
+    documentClose: emitter(),
     configuration: emitter()
   };
   const commands = new Map();
@@ -65,6 +66,7 @@ function fakeVscode(settings) {
       getWorkspaceFolder: () => ({ uri: { path: '/workspace' } }),
       asRelativePath: (uri) => uri.path.replace('/workspace/', ''),
       onDidChangeTextDocument: events.documentChange,
+      onDidCloseTextDocument: events.documentClose,
       onDidChangeConfiguration: events.configuration
     },
     window: {
@@ -155,5 +157,13 @@ test('a mouse click reveals one line, keyboard movement never does', () => {
 
   select(16, vscode.TextEditorSelectionChangeKind.Keyboard);
   assert.deepEqual(env.hidden, ['alpha', 'beta']);
+  extension.deactivate();
+});
+
+test('closing a document forgets its masking state', () => {
+  const { vscode, extension, api, env } = setup();
+  assert.equal(api.hiddenCount(env.document.uri), 2);
+  vscode.events.documentClose.fire(env.document);
+  assert.equal(api.hiddenCount(env.document.uri), 0);
   extension.deactivate();
 });

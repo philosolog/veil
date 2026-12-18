@@ -195,6 +195,12 @@ function activate(context) {
   context.subscriptions.push(vscode.window.onDidChangeTextEditorSelection(updateReveal));
   context.subscriptions.push(vscode.window.onDidChangeVisibleTextEditors(updateVisibleEditors));
   context.subscriptions.push(vscode.workspace.onDidChangeTextDocument((event) => scheduleUpdate(event.document)));
+  context.subscriptions.push(vscode.workspace.onDidCloseTextDocument((document) => {
+    const key = document.uri.toString();
+    clearTimeout(updateTimers.get(key));
+    updateTimers.delete(key);
+    hiddenCounts.delete(key);
+  }));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((event) => {
     if (event.affectsConfiguration('veil')) {
       updateVisibleEditors();
