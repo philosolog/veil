@@ -3,3 +3,6 @@
 test/**
 node_modules/**
 *.vsix
+.vscode-test/**
+package-lock.json
+.gitignore

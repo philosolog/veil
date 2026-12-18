@@ -8,6 +8,8 @@ let statusBar;
 let sessionEnabled = true;
 let revealed;
 const updateTimers = new Map();
+// Number of values currently masked per document URI, exposed to the integration tests.
+const hiddenCounts = new Map();
 
 function revealedLinesFor(editor) {
   return revealed && revealed.editor === editor ? revealed.lines : new Set();
@@ -88,6 +90,7 @@ function updateEditor(editor) {
   const protectedFile = documentIsProtected(editor.document, config);
   if (!protectedFile) {
     editor.setDecorations(decorationType, []);
+    hiddenCounts.set(editor.document.uri.toString(), 0);
     if (editor === vscode.window.activeTextEditor) {
       updateStatus(editor, false, 0, config);
     }
@@ -124,6 +127,7 @@ function updateEditor(editor) {
   });
 
   editor.setDecorations(decorationType, decorations);
+  hiddenCounts.set(editor.document.uri.toString(), decorations.length);
   if (editor === vscode.window.activeTextEditor) {
     updateStatus(editor, true, decorations.length, config);
   }
@@ -191,6 +195,12 @@ function activate(context) {
   context.subscriptions.push(vscode.window.onDidChangeTextEditorSelection(updateReveal));
   context.subscriptions.push(vscode.window.onDidChangeVisibleTextEditors(updateVisibleEditors));
   context.subscriptions.push(vscode.workspace.onDidChangeTextDocument((event) => scheduleUpdate(event.document)));
+  context.subscriptions.push(vscode.workspace.onDidCloseTextDocument((document) => {
+    const key = document.uri.toString();
+    clearTimeout(updateTimers.get(key));
+    updateTimers.delete(key);
+    hiddenCounts.delete(key);
+  }));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((event) => {
     if (event.affectsConfiguration('veil')) {
       updateVisibleEditors();
@@ -198,6 +208,12 @@ function activate(context) {
   }));
 
   updateVisibleEditors();
+
+  // Read-only view of masking state, used by the integration tests.
+  return {
+    hiddenCount: (uri) => hiddenCounts.get(uri.toString()) || 0,
+    isProtected: (document) => documentIsProtected(document, configuration())
+  };
 }
 
 function deactivate() {
@@ -205,6 +221,7 @@ function deactivate() {
     clearTimeout(timer);
   }
   updateTimers.clear();
+  hiddenCounts.clear();
   if (decorationType) {
     decorationType.dispose();
   }

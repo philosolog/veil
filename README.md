@@ -53,3 +53,16 @@ Disable other masking extensions while using Veil so their decorations do not af
 ## Security boundary
 
 Veil prevents accidental on-screen disclosure. Values remain in the file and can still be read by extensions, terminals, search, source control, and other processes.
+
+## Develop
+
+Use Node.js 22 or newer.
+
+```sh
+npm install
+npm test                  # unit tests and a headless activation smoke test
+npm run test:integration  # downloads VS Code into .vscode-test/ and runs the checks in a trusted and a Restricted Mode window
+npm run package           # writes veil-<version>.vsix
+```
+
+On Linux without a display, run the integration tests under `xvfb-run -a`.
