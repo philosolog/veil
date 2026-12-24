@@ -216,7 +216,8 @@ const NEW_ASSIGNMENT = /^\s*(?:export\s+)?["']?[\p{L}_][\p{L}\p{N}_.-]*["']?\s*[
 const TABLE = /^\s*\[\[?([^[\]]+)\]\]?\s*(?:[#;].*)?$/;
 // YAML tags, anchors and block scalar headers: the value itself is on the following lines.
 const VALUE_BELOW = /^(?:[&!]\S*(?:\s+|$))*(?:#.*|[|>][-+\d]*\s*(?:#.*)?)?$/;
-// A command substitution with a here-document, or one that starts on the next line.
+// A command substitution, and one that has a here-document or starts on the next line.
+const SUBSTITUTION = /(?<!(?:^|[^\\])\\)\$\(|`/;
 const HEREDOC = /(?:(?<!(?:^|[^\\])\\)\$\(|`).*<<|\$\(\s*$/;
 const BLOCK_SCALAR = /^(?:[&!]\S*\s+)*[|>]/;
 
@@ -449,7 +450,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         }
 
         // An embedded quoted value ends at its quote; anything else runs to the end of the line.
-        const closed = /^(?:"(?:\\.|[^"\\])*"|'[^']*')(?=[\s,;)\]}"'`]|$)/.exec(raw);
+        const closed = /^(?:"(?:\\.|[^"\\])*"|'[^']*')(?=["'`]?(?:[\s,;)\]}]|$))/.exec(raw);
         const quoted = closed && (!isFirst || excludedNext(raw.slice(closed[0].length))) ? closed : null;
         const value = quoted ? quoted[0] : raw;
         const bounds = valueBounds(value, format, valueStart > separatorEnd);
@@ -511,18 +512,25 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
 
   // End of a shell word list: a line break outside quotes and parentheses, not escaped.
   let shellUnclosed = 0;
+  let sawHeredoc = false;
   const unquoteMark = (mark) => mark.replace(/"((?:\\.|[^"\\])*\\?)"?|'([^']*)'?|\\(.)/g,
     (_part, double, single, escaped) => double?.replace(/\\([$`"\\])/g, '$1') ?? single ?? escaped);
   function shellValueEnd(from) {
     // Open quotes and parentheses, the innermost last. + stands for one inside (( )).
     const open = [];
     let substitution = false;
+    // Per open parenthesis whether it belongs to a word, such as $( ), and where the last one that
+    // does not was closed: only there does a # start a comment.
+    const inWord = [];
+    let subshellEnd = -1;
     const pending = [];
+    sawHeredoc = false;
     for (let at = from; at < text.length; at += 1) {
       const char = text[at];
       const inner = open[open.length - 1];
       if (pending.length > 0 && (char === '\n' || char === '\r')) {
         // The text of a here-document is not shell syntax. It ends at a line with only its mark.
+        sawHeredoc = true;
         for (const { tabs, mark } of pending.splice(0)) {
           const terminator = new RegExp(`[\\r\\n]${tabs ? '\\t*' : ''}${mark.replace(/[^\w]/g, '\\$&')}(?=[\\r\\n)]|$)`, 'g');
           terminator.lastIndex = at;
@@ -549,8 +557,13 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         // Nothing else is special here.
       } else if (char === '`' || (char === '(' && (inner !== '"' || text[at - 1] === '$'))) {
         substitution = substitution || inner === '"';
+        const word = /[$<>=]/.test(text[at - 1]);
+        if (char === '(') {
+          inWord.push(word);
+        }
         if (char === '(' && text[at + 1] === '(' && isArithmetic(at)) {
           open.push('+', '+');
+          inWord.push(word);
           at += 1;
         } else {
           open.push(char === '(' && inner === '+' && text[at - 1] !== '$' ? '+' : char);
@@ -560,7 +573,8 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
           open.push(char);
         } else if (char === ')' && (inner === '(' || inner === '+')) {
           open.pop();
-        } else if (char === '#' && /[\s;&|(]/.test(text[at - 1])) {
+          subshellEnd = inWord.pop() ? subshellEnd : at;
+        } else if (char === '#' && (/[\s;&|(]/.test(text[at - 1]) || subshellEnd === at - 1)) {
           at = endOfLine(at) - 1;
         } else if (open.length === 0 && (char === '\n' || char === '\r')) {
           return at;
@@ -738,11 +752,14 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
           mask(openStart, end, open.key);
           continuedUntil = Math.max(continuedUntil, end);
         }
-        if (sourced && start >= heredocUntil && shellUnclosed < 50 && HEREDOC.test(open.raw)) {
+        if (sourced && start >= heredocUntil && shellUnclosed < 50 && SUBSTITUTION.test(open.raw)) {
           const heredocEnd = shellValueEnd(openStart);
-          shellUnclosed += heredocEnd === -1 ? 1 : 0;
-          mask(openStart, heredocEnd, open.key);
-          heredocUntil = Math.max(heredocUntil, heredocEnd);
+          const follow = sawHeredoc || heredocEnd < text.length || HEREDOC.test(open.raw);
+          shellUnclosed += heredocEnd === -1 || !follow ? 1 : 0;
+          if (follow && heredocEnd > start + line.length) {
+            mask(openStart, heredocEnd, open.key);
+            heredocUntil = Math.max(heredocUntil, heredocEnd);
+          }
         }
       }
     }
