@@ -254,6 +254,15 @@ const MASKING_CASES = [
     ['note after a heredoc', file, 'A_KEY="$(\n  cat <<EOF\nzz1\nEOF\n)" # vis\nPORT=vis']
   ]),
   ['extglob before a hash', 'a.sh', 'A_KEY=$(printf @(one|two)#tag)\nPORT=vis'],
+  ...['.env', 'creds', 'a.sh'].flatMap((file) => [
+    ['joined quotes over two lines', file, 'export MODE=vis A_KEY="zz0""$(printf "\npart=zz1\n")"\nPORT=vis'],
+    ['second value over two lines', file, 'export MODE=vis A_KEY="$(printf "\npart=zz1\n")"\nPORT=vis'],
+    ['escaped space before a hash', file, 'A_KEY=$(cat <<EOF\nzz1\nEOF\n) \\ #zz2\nPORT=vis'],
+    ['open quote after a heredoc', file, 'A_KEY=$(cat <<EOF\npart=zz1\nEOF\n)"zz2'],
+    ['backtick after a quoted word', file, 'export MODE=vis A_KEY="zz0": `zz1'],
+    ['joined line before a hash', file, 'A_KEY=$(cat <<EOF\nzz1\nEOF\n)\\\n#zz2\nPORT=vis']
+  ]),
+  ['two kinds of note', 'creds', 'A_KEY=$(printf zz1) // vis # vis\nPORT=vis'],
   ['shift before a line break', 'a.sh', 'A_KEY=$(echo $((1 << 2))\n)\nPORT=vis'],
   ['shift by a name', 'a.sh', 'A_KEY=$((1 << x))\necho vis\nB_KEY="$((1 << x))"\necho vis'],
   ['quoted heredoc sign', 'a.sh', 'A_KEY=$(echo "<<x"\n)\nPORT=vis\nB_KEY=$(echo "a << b" &&\n  echo zz1)\nPORT=vis'],
@@ -292,6 +301,24 @@ test('exclusions hold on shared lines, in collections and in block text', () => 
   ]) {
     const ranges = findSecretRanges(text, ['*KEY*', '*CREDENTIAL*'], ['PUBLIC*'], fileName);
     assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['zz1'], text);
+  }
+});
+
+test('a note after a substitution leaves its quotes visible', () => {
+  for (const fileName of ['.env', 'creds', 'a.sh']) {
+    const text = 'A_KEY="$(date)" # note';
+    const ranges = findSecretRanges(text, ['*KEY*'], [], fileName);
+    assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['$(date)']);
+  }
+});
+
+test('an excluded key after a substitution stays visible', () => {
+  for (const fileName of ['.env', 'creds', 'a.sh']) {
+    for (const start of ['', 'export MODE=vis ']) {
+      const text = `${start}A_KEY="$(printf "one #two")" PUBLIC_KEY=vis`;
+      const ranges = findSecretRanges(text, ['*KEY*'], ['PUBLIC*'], fileName);
+      assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['$(printf "one #two")'], fileName);
+    }
   }
 });
 
