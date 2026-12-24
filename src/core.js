@@ -132,6 +132,8 @@ function findInlineComment(value, format, afterSpace) {
   const slashComments = format === 'json' || format === 'unknown';
   let quote = null;
   let escaped = false;
+  // Only a shell escapes a space outside quotes.
+  const shellEscapes = ['env', 'unknown', 'shell'].includes(format);
   let escapedAt = -1;
 
   for (let index = 0; index < value.length; index += 1) {
@@ -139,7 +141,7 @@ function findInlineComment(value, format, afterSpace) {
 
     if (escaped) {
       escaped = false;
-      escapedAt = index;
+      escapedAt = shellEscapes ? index : -1;
       continue;
     }
     if (char === '\\') {
@@ -550,6 +552,9 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
   const unquoteMark = (mark) => mark.replace(/"((?:\\.|[^"\\])*\\?)"?|'([^']*)'?|\\(.)/g,
     (_part, double, single, escaped) => double?.replace(/\\([$`"\\])/g, '$1') ?? single ?? escaped);
 
+  const lastHeredoc = text.lastIndexOf('<<');
+  const lastParenthesis = text.lastIndexOf(')');
+
   // Reads shell words up to a line break outside quotes and parentheses, or only the first word.
   // closed: whether that end was found (`end` is -1 for a word without one). note: where a comment
   // after the words starts, or -1. heredocs: where the texts of here-documents are.
@@ -563,11 +568,14 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     // An extensionless file may take the V: in ${V:-a} for a key, so this may start inside one.
     const open = /\$\{\w+[:=]$/.test(text.slice(Math.max(0, from - 100), from)) ? ['${'] : [];
     let openedAt = from;
+    // The first line breaks after it: any, and one that only an open ${ keeps from ending the value.
+    let firstBreak = -1;
+    let plainBreak = -1;
     // Whether nothing tells where the value ends if something stays open.
     let unclear = false;
     let quotedCommand = false;
     // What a # means here. 0: part of a word, 1: a comment, 2: a comment after a space.
-    let hash = /[ \t]/.test(text[from - 1]) ? 2 : 0;
+    let hash = /[ \t]/.test(text[from - 1]) ? 2 : Number(/\s/.test(text[from - 1]));
     let dollar = false;
     let note = -1;
     const heredocs = [];
@@ -586,7 +594,22 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
       const afterDollar = dollar;
       hash = 0;
       dollar = char === '$';
-      openedAt = open.length === 0 ? at : openedAt;
+      if (open.length === 0) {
+        openedAt = at;
+        firstBreak = -1;
+        plainBreak = -1;
+      } else if (char === '\n' || char === '\r') {
+        firstBreak = firstBreak === -1 ? at : firstBreak;
+        if (plainBreak === -1 && open.every((entry) => entry === '${')) {
+          plainBreak = at;
+        }
+        if (at > lastParenthesis && at > lastHeredoc && pending.length === 0
+          && open.some((entry) => entry.endsWith('('))) {
+          // Nothing below can close it, so do not use up the work limit.
+          shellBudget -= at - from;
+          return { end: wordOnly ? -1 : text.length, closed: false, note: -1, heredocs };
+        }
+      }
 
       if (pending.length > 0 && (char === '\n' || char === '\r')) {
         // The text of a here-document is not shell syntax. It ends at a line with only its mark.
@@ -673,7 +696,10 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     unclear = unclear || quotedCommand || pending.length > 0
       || open.some((entry) => ['(', '$(', '(('].includes(entry) || (entry === '`' && (open.length > 1 || heredocs.length > 0)));
     shellBudget -= limit - from;
-    return { end: unclear ? text.length : unclosedEnd(lineOf(openedAt)), closed: false, note: -1, heredocs };
+    // Lines joined by a \ belong to it in any case.
+    plainBreak = plainBreak === -1 && open.every((entry) => entry === '${') ? limit : plainBreak;
+    const certain = Math.max(openedAt, firstBreak === -1 ? limit : firstBreak, plainBreak);
+    return { end: unclear ? text.length : unclosedEnd(lineOf(certain)), closed: false, note: -1, heredocs };
   }
 
   // Where the value that starts at `from` on line `index` ends, which may be on a later line.
@@ -859,7 +885,9 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
             && (value.heredocs.length > 0 || (value.closed && open.raw.includes('$('))))) {
             end = shown;
             mask(openStart, end, open.key);
-            for (const body of value.heredocs) {
+            // Nothing in a substitution that has its here-document on the first line is read again.
+            const whole = { start: openStart, end: value.end };
+            for (const body of likely && value.closed ? [whole] : value.heredocs) {
               for (let inside = lineOf(body.start) + 1; lines[inside]?.start < body.end; inside += 1) {
                 heredocLines.add(inside);
               }
