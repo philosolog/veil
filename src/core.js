@@ -492,22 +492,33 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     return lines[last].start + lines[last].text.length;
   }
 
-  // Whether << is inside (( )) on its line, where it shifts a number.
-  function isShift(at) {
-    const before = text.slice(Math.max(0, at - 200), at);
-    return before.lastIndexOf('((') > Math.max(before.lastIndexOf('))'), before.lastIndexOf('\n'))
-      && /^[^\r\n]*\)\)/.test(text.slice(at, at + 200));
+  // Whether the (( at `at` is closed by )) on its line, so that << inside it shifts a number.
+  function isArithmetic(at) {
+    const inside = /(?:"[^"()\r\n]*"|[^"'\r\n])*/y;
+    inside.lastIndex = at + 2;
+    const line = inside.exec(text.slice(0, at + 1000))[0];
+    let depth = 2;
+    for (let index = 0; index < line.length; index += 1) {
+      depth += line[index] === '(' ? 1 : line[index] === ')' ? -1 : 0;
+      if (depth === 1) {
+        return line[index + 1] === ')';
+      }
+    }
+    return false;
   }
 
   // End of a shell word list: a line break outside quotes and parentheses, not escaped.
   let shellUnclosed = 0;
+  const unquoteMark = (mark) => mark.replace(/"((?:\\.|[^"\\])*\\?)"?|'([^']*)'?|\\(.)/g,
+    (_part, double, single, escaped) => double?.replace(/\\([$`"\\])/g, '$1') ?? single ?? escaped);
   function shellValueEnd(from) {
-    let quote = '';
-    let depth = 0;
+    // Open quotes and parentheses, the innermost last. + stands for one inside (( )).
+    const open = [];
     let substitution = false;
     const pending = [];
     for (let at = from; at < text.length; at += 1) {
       const char = text[at];
+      const inner = open[open.length - 1];
       if (pending.length > 0 && (char === '\n' || char === '\r')) {
         // The text of a here-document is not shell syntax. It ends at a line with only its mark.
         for (const { tabs, mark } of pending.splice(0)) {
@@ -520,31 +531,42 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
           at = terminator.lastIndex;
         }
         at -= 1;
-      } else if (char === '<' && text[at + 1] === '<' && text[at + 2] !== '<' && text[at - 1] !== '<' && quote !== "'"
-        && (substitution || (depth > 0 && quote !== '"')) && !isShift(at)) {
-        const heredoc = /<<(-?)[ \t]*((?:"[^"\r\n]*"?|'[^'\r\n]*'?|\\.|[^\s"'\\;&|<>()])*)/y;
+      } else if (char === '<' && text[at + 1] === '<' && text[at + 2] !== '<' && text[at - 1] !== '<'
+        && (inner === '(' || inner === '`' || (substitution && inner !== '+'))) {
+        const heredoc = /<<(-?)[ \t]*((?:"(?:\\[^\r\n]|[^"\\\r\n])*\\?"?|'[^'\r\n]*'?|\\.|[^\s"'\\;&|<>()])*)/y;
         heredoc.lastIndex = at;
         const [opening, tabs, mark] = heredoc.exec(text);
-        pending.push({ tabs, mark: mark.replace(/"([^"]*)"?|'([^']*)'?|\\(.)/g, '$1$2$3') });
+        pending.push({ tabs, mark: unquoteMark(mark) });
         at += opening.length - 1;
-      } else if (char === '\\' && quote !== "'") {
+      } else if (char === '\\' && inner !== "'") {
         at += text.startsWith('\r\n', at + 1) ? 2 : 1;
-      } else if (quote) {
-        substitution = substitution || (quote === '"' && (char === '`' || (char === '$' && text[at + 1] === '(')));
-        quote = char === quote ? '' : quote;
-      } else if (char === '"' || char === "'" || char === '`') {
-        quote = char;
-      } else if (char === '(') {
-        depth += 1;
-      } else if (char === ')') {
-        depth -= 1;
-      } else if (char === '#' && /\s/.test(text[at - 1])) {
-        at = endOfLine(at) - 1;
-      } else if (depth <= 0 && (char === '\n' || char === '\r')) {
-        return at;
+      } else if (char === inner && char !== '(') {
+        open.pop();
+      } else if (inner === "'") {
+        // Nothing else is special here.
+      } else if (char === '`' || (char === '(' && (inner !== '"' || text[at - 1] === '$'))) {
+        substitution = substitution || inner === '"';
+        if (char === '(' && text[at + 1] === '(' && isArithmetic(at)) {
+          open.push('+', '+');
+          at += 1;
+        } else {
+          open.push(char === '(' && inner === '+' && text[at - 1] !== '$' ? '+' : char);
+        }
+      } else if (inner !== '"') {
+        if (char === '"' || char === "'") {
+          open.push(char);
+        } else if (char === ')' && (inner === '(' || inner === '+')) {
+          open.pop();
+        } else if (char === '#' && /[\s;&|()]/.test(text[at - 1])) {
+          at = endOfLine(at) - 1;
+        } else if (open.length === 0 && (char === '\n' || char === '\r')) {
+          return at;
+        }
       }
     }
-    return pending.length === 0 && (quote || depth > 0) ? -1 : text.length;
+    // A lone open quote stops at the next assignment. With a parenthesis or substitution nothing
+    // tells where the value ends, so it is masked to the end.
+    return pending.length === 0 && open.length === 1 && open[0] !== '(' && !substitution ? -1 : text.length;
   }
 
   // Where the value that starts at `from` on line `index` ends, which may be on a later line.
