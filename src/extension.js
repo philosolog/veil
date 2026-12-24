@@ -7,7 +7,6 @@ let decorationType;
 let statusBar;
 let sessionEnabled = true;
 let revealed;
-const updateTimers = new Map();
 // Number of values currently masked per document URI, exposed to the integration tests.
 const hiddenCounts = new Map();
 
@@ -15,40 +14,70 @@ function revealedLinesFor(editor) {
   return revealed && revealed.editor === editor ? revealed.lines : new Set();
 }
 
-function configuration() {
-  const config = vscode.workspace.getConfiguration('veil');
+// A setting of the wrong type must not stop masking with an exception.
+function patternList(value) {
+  return (Array.isArray(value) ? value : [value]).filter((pattern) => typeof pattern === 'string');
+}
+
+// An untrusted folder may add patterns to the user's, but not replace them: an empty list would
+// switch masking off. The other settings that weaken masking are restricted in package.json.
+function includePatterns(config, name) {
+  if (vscode.workspace.isTrusted) {
+    return patternList(config.get(name, []));
+  }
+  const { defaultValue, globalValue, workspaceValue, workspaceFolderValue } = config.inspect(name) || {};
+  return [globalValue ?? defaultValue, workspaceValue, workspaceFolderValue].flatMap(patternList);
+}
+
+function configuration(document) {
+  const config = vscode.workspace.getConfiguration('veil', fileUri(document));
+  const maskText = config.get('mask.text');
   return {
-    enabled: config.get('enabled', true),
-    includeFiles: config.get('files.include', []),
-    excludeFiles: config.get('files.exclude', []),
-    includeKeys: config.get('keys.include', []),
-    excludeKeys: config.get('keys.exclude', []),
-    maskText: config.get('mask.text', '••••••••'),
-    hoverReveal: config.get('hover.reveal', false),
-    showStatusBar: config.get('statusBar.show', true)
+    enabled: config.get('enabled', true) !== false,
+    includeFiles: includePatterns(config, 'files.include'),
+    excludeFiles: patternList(config.get('files.exclude', [])),
+    includeKeys: includePatterns(config, 'keys.include'),
+    excludeKeys: patternList(config.get('keys.exclude', [])),
+    maskText: typeof maskText === 'string' ? maskText : '••••••••',
+    hoverReveal: config.get('hover.reveal', false) === true,
+    showStatusBar: vscode.workspace.getConfiguration('veil').get('statusBar.show', true)
   };
 }
 
-function relativePath(document) {
-  const folder = vscode.workspace.getWorkspaceFolder(document.uri);
-  if (folder) {
-    return vscode.workspace.asRelativePath(document.uri, false).replace(/\\/g, '/');
+// The file a document shows. Diff editors and unsaved files use other schemes with the same path.
+function fileUri(document) {
+  const { uri } = document;
+  if (uri.scheme === 'file') {
+    return uri;
   }
-  return document.uri.path.split('/').pop() || document.fileName;
+  let { path } = uri;
+  if (uri.scheme === 'git') {
+    try {
+      // The Git extension may append .git to the path; the query has the real one.
+      return vscode.Uri.file(JSON.parse(uri.query).path);
+    } catch {
+      path = path.replace(/\.git$/, '');
+    }
+  }
+  return vscode.Uri.file(path);
+}
+
+function relativePath(document) {
+  const uri = fileUri(document);
+  if (vscode.workspace.getWorkspaceFolder(uri)) {
+    return vscode.workspace.asRelativePath(uri, false).replace(/\\/g, '/');
+  }
+  return uri.path.split('/').pop() || document.fileName;
 }
 
 function documentIsProtected(document, config) {
-  return document.uri.scheme === 'file'
-    && config.enabled
+  return config.enabled
     && sessionEnabled
     && isFileIncluded(relativePath(document), config.includeFiles, config.excludeFiles);
 }
 
-function recreateDecoration() {
-  if (decorationType) {
-    decorationType.dispose();
-  }
-
+// Created once: replacing the type would show every value until the new decorations are applied.
+function createDecoration() {
   decorationType = vscode.window.createTextEditorDecorationType({
     letterSpacing: '-1000em',
     color: 'transparent',
@@ -62,7 +91,7 @@ function updateStatus(editor, protectedFile, count, config) {
   if (!statusBar) {
     return;
   }
-  if (!config.showStatusBar || !editor) {
+  if (!editor || !config.showStatusBar) {
     statusBar.hide();
     return;
   }
@@ -81,12 +110,16 @@ function updateStatus(editor, protectedFile, count, config) {
   statusBar.show();
 }
 
+function secretsIn(document, config) {
+  return findSecretRanges(document.getText(), config.includeKeys, config.excludeKeys, relativePath(document));
+}
+
 function updateEditor(editor) {
   if (!editor || !decorationType) {
     return;
   }
 
-  const config = configuration();
+  const config = configuration(editor.document);
   const protectedFile = documentIsProtected(editor.document, config);
   if (!protectedFile) {
     editor.setDecorations(decorationType, []);
@@ -97,11 +130,7 @@ function updateEditor(editor) {
     return;
   }
 
-  const secrets = findSecretRanges(
-    editor.document.getText(),
-    config.includeKeys,
-    config.excludeKeys
-  );
+  const secrets = secretsIn(editor.document, config);
   const revealedLines = revealedLinesFor(editor);
   const decorations = secrets.filter((secret) => (
     !revealedLines.has(editor.document.positionAt(secret.start).line)
@@ -121,7 +150,7 @@ function updateEditor(editor) {
         }
       },
       hoverMessage: config.hoverReveal
-        ? new vscode.MarkdownString(`\`${editor.document.getText(range)}\``)
+        ? new vscode.MarkdownString().appendCodeblock(editor.document.getText(range), 'text')
         : undefined
     };
   });
@@ -134,20 +163,18 @@ function updateEditor(editor) {
 }
 
 function updateVisibleEditors() {
-  const config = configuration();
-  recreateDecoration();
   for (const editor of vscode.window.visibleTextEditors) {
     updateEditor(editor);
   }
   if (!vscode.window.activeTextEditor) {
-    updateStatus(undefined, false, 0, config);
+    updateStatus();
   }
 }
 
 function updateReveal(event) {
   const editor = event.textEditor;
   const document = editor.document;
-  const config = configuration();
+  const config = configuration(document);
   // Only a mouse click reveals, so keyboard navigation cannot expose values during screen sharing.
   const clicked = event.kind === vscode.TextEditorSelectionChangeKind.Mouse
     && documentIsProtected(document, config);
@@ -155,7 +182,7 @@ function updateReveal(event) {
   const lines = nextRevealedLines(
     previous,
     event.selections.map(({ active }) => ({ line: active.line, offset: document.offsetAt(active) })),
-    clicked ? findSecretRanges(document.getText(), config.includeKeys, config.excludeKeys) : []
+    clicked ? secretsIn(document, config) : []
   );
   if (lines.size === previous.size && [...lines].every((line) => previous.has(line))) {
     return;
@@ -164,25 +191,35 @@ function updateReveal(event) {
   updateEditor(editor);
 }
 
-function scheduleUpdate(document) {
-  const key = document.uri.toString();
-  clearTimeout(updateTimers.get(key));
-  updateTimers.set(key, setTimeout(() => {
-    updateTimers.delete(key);
-    for (const editor of vscode.window.visibleTextEditors) {
-      if (editor.document === document) {
-        updateEditor(editor);
-      }
+// Runs on every change without a delay, so that a typed or pasted value is not readable meanwhile.
+function updateChangedDocument({ document, contentChanges }) {
+  // Lines were added or removed at or above a revealed line, so its number may now be another secret's.
+  if (revealed && revealed.editor.document === document) {
+    const lastRevealed = Math.max(...revealed.lines);
+    if (contentChanges.some(({ range, text }) => range.start.line <= lastRevealed
+      && (range.start.line !== range.end.line || /[\r\n]/.test(text)))) {
+      revealed = undefined;
     }
-  }, 75));
+  }
+
+  if (!documentIsProtected(document, configuration(document))) {
+    return;
+  }
+  for (const editor of vscode.window.visibleTextEditors) {
+    if (editor.document === document) {
+      updateEditor(editor);
+    }
+  }
 }
 
 function activate(context) {
+  createDecoration();
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   context.subscriptions.push(statusBar);
 
   context.subscriptions.push(vscode.commands.registerCommand('veil.toggle', () => {
     sessionEnabled = !sessionEnabled;
+    revealed = undefined;
     updateVisibleEditors();
   }));
   context.subscriptions.push(vscode.commands.registerCommand('veil.rescan', updateVisibleEditors));
@@ -194,33 +231,28 @@ function activate(context) {
   }));
   context.subscriptions.push(vscode.window.onDidChangeTextEditorSelection(updateReveal));
   context.subscriptions.push(vscode.window.onDidChangeVisibleTextEditors(updateVisibleEditors));
-  context.subscriptions.push(vscode.workspace.onDidChangeTextDocument((event) => scheduleUpdate(event.document)));
+  context.subscriptions.push(vscode.workspace.onDidChangeTextDocument(updateChangedDocument));
   context.subscriptions.push(vscode.workspace.onDidCloseTextDocument((document) => {
-    const key = document.uri.toString();
-    clearTimeout(updateTimers.get(key));
-    updateTimers.delete(key);
-    hiddenCounts.delete(key);
+    hiddenCounts.delete(document.uri.toString());
   }));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((event) => {
     if (event.affectsConfiguration('veil')) {
+      revealed = undefined;
       updateVisibleEditors();
     }
   }));
+  context.subscriptions.push(vscode.workspace.onDidGrantWorkspaceTrust(updateVisibleEditors));
 
   updateVisibleEditors();
 
   // Read-only view of masking state, used by the integration tests.
   return {
     hiddenCount: (uri) => hiddenCounts.get(uri.toString()) || 0,
-    isProtected: (document) => documentIsProtected(document, configuration())
+    isProtected: (document) => documentIsProtected(document, configuration(document))
   };
 }
 
 function deactivate() {
-  for (const timer of updateTimers.values()) {
-    clearTimeout(timer);
-  }
-  updateTimers.clear();
   hiddenCounts.clear();
   if (decorationType) {
     decorationType.dispose();

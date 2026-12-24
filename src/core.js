@@ -1,34 +1,84 @@
 'use strict';
 
-function escapeRegExp(value) {
-  return value.replace(/[|\\{}()[\]^$+?.]/g, '\\$&');
-}
+// Glob patterns become tokens that are matched in one pass over the value. A regular expression
+// would backtrack exponentially on patterns such as *a*a*a*b, which any workspace can supply.
+const patternCache = new Map();
 
-function wildcardToRegExp(pattern, pathMode = false) {
-  let source = '';
+function patternTokens(pattern, pathMode) {
+  const cacheKey = `${pathMode}:${pattern}`;
+  let tokens = patternCache.get(cacheKey);
+  if (tokens) {
+    return tokens;
+  }
 
+  tokens = [];
   for (let index = 0; index < pattern.length; index += 1) {
     const char = pattern[index];
-    const next = pattern[index + 1];
 
-    if (char === '*' && next === '*') {
+    if (char === '*' && pattern[index + 1] === '*') {
       if (pathMode && pattern[index + 2] === '/') {
-        source += '(?:.*/)?';
+        tokens.push('directories');
         index += 2;
       } else {
-        source += '.*';
+        if (tokens[tokens.length - 1] !== 'anything') {
+          tokens.push('anything');
+        }
         index += 1;
       }
     } else if (char === '*') {
-      source += pathMode ? '[^/]*' : '.*';
+      if (tokens[tokens.length - 1] !== 'anything') {
+        tokens.push(pathMode ? 'segment' : 'anything');
+      }
     } else if (char === '?') {
-      source += pathMode ? '[^/]' : '.';
+      tokens.push(pathMode ? 'segmentChar' : 'anyChar');
     } else {
-      source += escapeRegExp(char);
+      tokens.push({ char: char.toLowerCase() });
     }
   }
 
-  return new RegExp(`^${source}$`, 'i');
+  if (patternCache.size > 1000) {
+    patternCache.clear();
+  }
+  patternCache.set(cacheKey, tokens);
+  return tokens;
+}
+
+function matchesWildcard(value, pattern, pathMode = false) {
+  const tokens = patternTokens(pattern, pathMode);
+  let states = new Set();
+  const enter = (set, state) => {
+    set.add(state);
+    while (['anything', 'segment', 'directories'].includes(tokens[state])) {
+      state += 1;
+      set.add(state);
+    }
+  };
+  enter(states, 0);
+
+  for (const char of value.split('')) {
+    const next = new Set();
+    for (const state of states) {
+      const token = tokens[state];
+      if (token === 'anything' || (token === 'segment' && char !== '/')) {
+        enter(next, state);
+      } else if (token === 'directories') {
+        // Stay inside the directory part; only a slash may leave it.
+        next.add(state);
+        if (char === '/') {
+          enter(next, state + 1);
+        }
+      } else if (token === 'anyChar' || (token === 'segmentChar' && char !== '/')
+        || (token && token.char === char.toLowerCase())) {
+        enter(next, state + 1);
+      }
+    }
+    states = next;
+    if (states.size === 0) {
+      return false;
+    }
+  }
+
+  return states.has(tokens.length);
 }
 
 function normalizePath(value) {
@@ -43,8 +93,9 @@ function matchesFilePattern(relativePath, pattern) {
   const normalizedPath = normalizePath(relativePath);
   const normalizedPattern = normalizePath(pattern.trim());
   const basename = normalizedPath.split('/').pop() || normalizedPath;
-  const target = normalizedPattern.includes('/') ? normalizedPath : basename;
-  return wildcardToRegExp(normalizedPattern, true).test(target);
+  // Test the pattern as written: /.env and ./.env name one file, not every .env.
+  const target = /[\\/]/.test(pattern.trim()) ? normalizedPath : basename;
+  return matchesWildcard(target, normalizedPattern, true);
 }
 
 function isFileIncluded(relativePath, includePatterns, excludePatterns = []) {
@@ -68,11 +119,17 @@ function matchesKey(key, patterns) {
     if (typeof pattern !== 'string' || pattern === '') {
       return false;
     }
-    return wildcardToRegExp(pattern).test(key);
+    return matchesWildcard(key, pattern);
   });
 }
 
-function findInlineComment(value) {
+function findInlineComment(value, format, afterSpace) {
+  // In .properties files a # after the value belongs to the value.
+  if (format === 'properties') {
+    return value.length;
+  }
+
+  const slashComments = format === 'json' || format === 'unknown';
   let quote = null;
   let escaped = false;
 
@@ -93,14 +150,12 @@ function findInlineComment(value) {
       }
       continue;
     }
-    if (char === '"' || char === "'") {
+    if (char === '"' || char === "'" || char === '`') {
       quote = char;
       continue;
     }
-    if (char === '#' && (index === 0 || /\s/.test(value[index - 1]))) {
-      return index;
-    }
-    if (char === '/' && value[index + 1] === '/' && (index === 0 || /\s/.test(value[index - 1]))) {
+    const spaced = index === 0 ? afterSpace : /\s/.test(value[index - 1]);
+    if (spaced && (char === '#' || (slashComments && index > 0 && char === '/' && value[index + 1] === '/'))) {
       return index;
     }
   }
@@ -108,65 +163,620 @@ function findInlineComment(value) {
   return value.length;
 }
 
-function valueBounds(rawValue) {
-  const commentIndex = findInlineComment(rawValue);
-  const withoutComment = rawValue.slice(0, commentIndex).replace(/\s+$/, '');
-  const leading = withoutComment.length - withoutComment.trimStart().length;
-  let start = leading;
+// afterSpace: whether whitespace separates the value from its key. KEY=#abc is a value, KEY= #abc a comment.
+function valueBounds(rawValue, format = 'unknown', afterSpace = true) {
+  const commentIndex = findInlineComment(rawValue, format, afterSpace);
+  const withoutComment = rawValue.slice(0, commentIndex).trimEnd();
+  let start = withoutComment.length - withoutComment.trimStart().length;
   let end = withoutComment.length;
 
   if (end <= start) {
     return null;
   }
 
-  if (withoutComment[end - 1] === ',') {
-    end -= 1;
-    while (end > start && /\s/.test(withoutComment[end - 1])) {
-      end -= 1;
-    }
+  // A trailing comma is punctuation in JSON and TOML, but part of the value in the other formats.
+  if (withoutComment[end - 1] === ',' && ['json', 'toml', 'unknown'].includes(format)) {
+    end = withoutComment.slice(0, end - 1).trimEnd().length;
   }
 
   const first = withoutComment[start];
-  const last = withoutComment[end - 1];
-  if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+  if ((first === '"' || first === "'") && withoutComment[end - 1] === first) {
     start += 1;
     end -= 1;
   }
 
-  if (end <= start || ['{', '['].includes(withoutComment[start])) {
-    return null;
-  }
-
-  return { start, end };
+  return end > start ? { start, end } : null;
 }
 
-function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = []) {
-  const ranges = [];
-  let lineStart = 0;
+const FORMATS = {
+  json: 'json', jsonc: 'json', json5: 'json', webmanifest: 'json', tfstate: 'json',
+  yaml: 'yaml', yml: 'yaml',
+  toml: 'toml',
+  env: 'env',
+  sh: 'shell', bash: 'shell', zsh: 'shell', ksh: 'shell', envrc: 'shell',
+  bashrc: 'shell', zshrc: 'shell', bash_profile: 'shell', profile: 'shell',
+  properties: 'properties', ini: 'properties', cfg: 'properties', conf: 'properties'
+};
 
-  for (const line of text.split(/\n/)) {
-    const assignment = /^(\s*(?:export\s+)?(?:"([^"]+)"|'([^']+)'|([A-Za-z_][\w.-]*))\s*(?:=|:)\s*)(.*)$/.exec(line);
+function detectFormat(fileName, text) {
+  const extensions = fileName.toLowerCase().split(/[\\/]/).pop().split('.').slice(1).reverse();
+  const known = extensions.find((extension) => Object.hasOwn(FORMATS, extension));
+  if (known) {
+    return FORMATS[known];
+  }
+  // Not a shell group such as { KEY=x; } or a TOML table such as [[name]].
+  return /^\s*(?:\{\s*(?:["'}/]|[\w$]+\s*:|$)|\[\s*(?:\{|"(?:\\.|[^"\\])*"\s*[,\]]|\[\s*[{["\d]))/.test(text) ? 'json' : 'unknown';
+}
 
-    if (assignment) {
-      const key = assignment[2] || assignment[3] || assignment[4];
-      const prefix = assignment[1];
-      const rawValue = assignment[5];
-      const included = matchesKey(key, includeKeyPatterns);
-      const excluded = matchesKey(key, excludeKeyPatterns);
-      const bounds = valueBounds(rawValue);
+// One key and its separator. The first group is what may stand before a key, so that several
+// assignments on a line, commented-out ones and `export KEY=` are all found.
+const ASSIGNMENT = /(^|[\s{[(,;#"'`=]|\/\/|(?<=:)|--?|\.(?=["']))(?:"([^"\\]+)"|'([^'\\]+)'|\\"([^"\\]+)\\"|([\p{L}\p{N}_][\p{L}\p{N}_.\/@$-]*(?:\[["']?[\w.-]*["']?\])?))\s*(?:\+?=|:)/gu;
+// A line that starts a new assignment. An unclosed quote never reaches past it.
+const NEW_ASSIGNMENT = /^\s*(?:export\s+)?["']?[\p{L}_][\p{L}\p{N}_.-]*["']?\s*[=:]\s*[^=\s]/u;
+const TABLE = /^\s*\[\[?([^[\]]+)\]\]?\s*(?:[#;].*)?$/;
+// YAML tags, anchors and block scalar headers: the value itself is on the following lines.
+const VALUE_BELOW = /^(?:[&!]\S*(?:\s+|$))*(?:#.*|[|>][-+\d]*\s*(?:#.*)?)?$/;
+// A command substitution with a here-document, or one that starts on the next line.
+const HEREDOC = /(?:(?<!(?:^|[^\\])\\)\$\(|`).*<<|\$\(\s*$/;
+const BLOCK_SCALAR = /^(?:[&!]\S*\s+)*[|>]/;
 
-      if (included && !excluded && bounds) {
-        ranges.push({
-          key,
-          start: lineStart + prefix.length + bounds.start,
-          end: lineStart + prefix.length + bounds.end
+function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fileName = '') {
+  const format = detectFormat(fileName, text);
+  const colonNests = format === 'yaml' || format === 'unknown';
+  const spans = [];
+  const keyCache = new Map();
+  const missingQuotes = new Map();
+
+  // true: mask, false: excluded, undefined: decided by the enclosing key, if any.
+  function keyRule(key) {
+    if (!keyCache.has(key)) {
+      keyCache.set(key, matchesKey(key, excludeKeyPatterns)
+        ? false
+        : matchesKey(key, includeKeyPatterns) || undefined);
+    }
+    return keyCache.get(key);
+  }
+
+  // Rule for a TOML name: the closest of the name itself and the tables it is in.
+  function dottedRule(name) {
+    const parts = (name.match(/(?:"[^"]*"|'[^']*'|[^."'])+/g) || []).map((part) => part.replace(/["']/g, '').trim());
+    for (let count = Math.min(parts.length, 50); count > 0; count -= 1) {
+      const rule = keyRule(parts.slice(0, count).join('.')) ?? keyRule(parts[count - 1]);
+      if (rule !== undefined) {
+        return rule;
+      }
+    }
+    return undefined;
+  }
+
+  function mask(start, end, key) {
+    if (end > start) {
+      spans.push({ key, start, end });
+    }
+  }
+
+  // Index of the quote (one or three characters) that closes a value, or -1.
+  function closingQuote(from, quote, escapes) {
+    if (missingQuotes.get(quote) <= from) {
+      return -1;
+    }
+    for (let index = from; index < text.length; index += 1) {
+      if (escapes && text[index] === '\\') {
+        index += 1;
+      } else if ((format === 'yaml' || format === 'unknown') && quote === "'" && text.startsWith("''", index)) {
+        // YAML writes a quote inside single quotes as two.
+        index += 1;
+      } else if (text.startsWith(quote, index)) {
+        return index;
+      }
+    }
+    missingQuotes.set(quote, from);
+    return -1;
+  }
+
+  function scanComment(start, comment) {
+    let offset = start;
+    for (const line of comment.split(/\r\n|\r|\n/)) {
+      scanAssignments(offset, line, false);
+      offset += line.length + (text.startsWith('\r\n', offset + line.length) ? 2 : 1);
+    }
+  }
+
+  // Reads one or more JSON values, or a YAML/TOML flow collection, masking the scalars of matching
+  // keys. Returns the end of the collection, or -1 if it is never closed.
+  function scanCollection(from, forced, forcedKey) {
+    const json = format === 'json';
+    const token = json
+      ? /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\(?:\r\n|[\s\S])|[^"\\\r\n])*"?|'(?:\\(?:\r\n|[\s\S])|[^'\\\r\n])*'?|[{}[\],:]|(?:[^\s{}[\],:"'/]|\/(?![/*]))+/g
+      : format === 'toml'
+        ? /#[^\r\n]*|"""|'''|["'{}[\],=]|:(?=[\s"'{[]|$)|(?:[^\s{}[\],:="']|:(?=[^\s"'{[]))(?:[^\s{}[\],:=]|:(?=[^\s"'{[]))*/g
+        : /#[^\r\n]*|"""|'''|["'{}[\],]|:(?=[\s"'{[]|$)|(?:[^\s{}[\],:"']|:(?=[^\s"'{[]))(?:[^\s{}[\],:]|:(?=[^\s"'{[]))*/g;
+    const stack = [];
+    let current = { rule: forced, key: forcedKey, value: forced, valueKey: forcedKey };
+    token.lastIndex = from;
+
+    for (let match = token.exec(text); match; match = token.exec(text)) {
+      const word = match[0];
+      const start = match.index;
+
+      if (json ? /^\/[/*]/.test(word) : word[0] === '#') {
+        scanComment(start, word);
+      } else if (word === '{' || word === '[') {
+        stack.push(current);
+        current = { rule: current.value, key: current.valueKey, value: current.value, valueKey: current.valueKey };
+      } else if (word === '}' || word === ']') {
+        if (stack.length === 0) {
+          if (!json) {
+            return start;
+          }
+          continue;
+        }
+        current = stack.pop();
+        if (stack.length === 0 && !json) {
+          return token.lastIndex;
+        }
+      } else if (word === ',') {
+        current.value = current.rule;
+        current.valueKey = current.key;
+      } else if (json && /^[^"']*=/.test(word)) {
+        // Not JSON after all, such as a template: read the line as assignments.
+        let lineStart = start;
+        while (lineStart > 0 && !/[\r\n]/.test(text[lineStart - 1])) {
+          lineStart -= 1;
+        }
+        const lineEnd = endOfLine(start);
+        scanAssignments(lineStart, text.slice(lineStart, lineEnd), false);
+        token.lastIndex = lineEnd;
+      } else if (word !== ':' && word !== '=') {
+        let innerStart = start;
+        let innerEnd = start + word.length;
+        const quote = /^["']/.test(word) ? word : '';
+        if (quote && json) {
+          innerStart += 1;
+          innerEnd -= word.length > 1 && word.endsWith(word[0]) ? 1 : 0;
+        } else if (quote) {
+          innerStart = token.lastIndex;
+          const close = closingQuote(innerStart, quote, quote[0] === '"');
+          innerEnd = close === -1 ? endOfLine(innerStart) : close;
+          token.lastIndex = close === -1 ? innerEnd : close + quote.length;
+        }
+
+        // A word followed by a separator is a key; any other word is a value.
+        let separator = /\s*:(?=[\s"'{[]|$)/y;
+        if (json) {
+          separator = /\s*(?:\/\*(?:[^*]|\*(?!\/))*\*\/\s*|\/\/[^\r\n]*[\r\n]\s*)*:/y;
+        } else if (format === 'toml') {
+          separator = /\s*=/y;
+        } else if (quote) {
+          separator = /\s*:/y;
+        }
+        separator.lastIndex = token.lastIndex;
+        if (json && !quote && current.value && /:[ \t]?$/.test(text.slice(Math.max(from, start - 2), start))
+          && text[token.lastIndex] === ':') {
+          // Not JSON: a word right after a colon is a value, such as https://host in YAML.
+          const rest = /[^\s,{}[\]]*/y;
+          rest.lastIndex = start;
+          mask(start, start + rest.exec(text)[0].length, current.valueKey);
+          token.lastIndex = rest.lastIndex;
+        } else if (separator.test(text)) {
+          const key = text.slice(innerStart, innerEnd).replace(
+            /\\(?:u([\da-f]{4})|x([\da-f]{2})|([\s\S]))/gi,
+            (_escape, unicode, hex, char) => char ?? String.fromCharCode(parseInt(unicode || hex, 16))
+          );
+          const rule = keyRule(key);
+          current.value = rule === undefined ? current.rule : rule;
+          current.valueKey = rule === undefined ? current.key : key;
+          if (json && separator.lastIndex - token.lastIndex > 2) {
+            const between = text.slice(token.lastIndex, separator.lastIndex - 1);
+            for (const comment of between.matchAll(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g)) {
+              scanComment(token.lastIndex + comment.index, comment[0]);
+            }
+          }
+          token.lastIndex = separator.lastIndex;
+        } else if (current.value) {
+          mask(innerStart, innerEnd, current.valueKey);
+        } else if (!json && !quote && word.includes('=')) {
+          // An item such as KEY=value or KEY="a value", up to its closing quote or the next item.
+          const opening = /^[^=]*=(["'])/.exec(word);
+          let close = opening ? closingQuote(start + opening[0].length, opening[1], opening[1] === '"') : -1;
+          const nextKey = /(["'])[^"'\r\n]*\1\s*:/y;
+          nextKey.lastIndex = Math.max(close, 0);
+          if (close !== -1 && nextKey.test(text)) {
+            // That quote opens the next key, so this one is plain text and the item ends at a comma.
+            close = -1;
+          }
+          const item = /[^,{}[\]\r\n]*/y;
+          item.lastIndex = start;
+          const itemEnd = close === -1 ? start + item.exec(text)[0].length : close + 1;
+          scanAssignments(start, text.slice(start, itemEnd), false);
+          token.lastIndex = Math.max(token.lastIndex, itemEnd);
+        }
+      }
+    }
+    return stack.length === 0 ? text.length : -1;
+  }
+
+  function endOfLine(offset) {
+    const lineBreak = /[\r\n]|$/g;
+    lineBreak.lastIndex = offset;
+    return lineBreak.exec(text).index;
+  }
+
+  function excludedNext(rest) {
+    const next = /^[\s,;]+(?:export\s+)?["']?([\p{L}_][\p{L}\p{N}_.-]*)["']?\s*[=:]/u.exec(rest);
+    return next !== null && keyRule(next[1]) === false;
+  }
+
+  // Masks every matching assignment on one line. Returns the first assignment, for nesting, with
+  // the matching ones that reach the end of the line, which may continue below, as `open`.
+  function scanAssignments(lineStart, line, forced, forcedKey) {
+    ASSIGNMENT.lastIndex = 0;
+    let first;
+
+    for (let match = ASSIGNMENT.exec(line); match; match = ASSIGNMENT.exec(line)) {
+      // A subscript is part of the key: tokens[], settings['api_key'].
+      let key = match[2] || match[3] || match[4] || match[5];
+      const separatorEnd = ASSIGNMENT.lastIndex;
+      let keyStart = match.index + match[1].length;
+      const isFirst = !first;
+      let rule = keyRule(key) ?? keyRule(key.replace(/\[.*\]$/, ''));
+
+      const colon = line[separatorEnd - 1] === ':';
+      if (isFirst && format !== 'env' && format !== 'shell') {
+        // YAML and TOML keys may contain spaces or quoted parts.
+        const labelStart = /^[\s#;]*(?:-\s+)*/.exec(line)[0].length;
+        const label = line.slice(labelStart, separatorEnd - 1).trim();
+        rule = rule ?? keyRule(label) ?? (format === 'toml' ? dottedRule(label) : undefined);
+        if (colon && colonNests) {
+          keyStart = Math.min(keyStart, labelStart);
+        }
+      }
+      if (isFirst && rule === undefined && forced) {
+        rule = true;
+        key = forcedKey;
+      }
+
+      const valueStart = separatorEnd + line.slice(separatorEnd).search(/\S|$/);
+      const raw = line.slice(valueStart);
+      const assignment = { key, rule, keyStart, valueStart, raw, colon, open: [] };
+      first = first || assignment;
+
+      if (rule) {
+        if (colon && colonNests && VALUE_BELOW.test(raw)) {
+          // Still look inside a comment on this line.
+          ASSIGNMENT.lastIndex = separatorEnd;
+          continue;
+        }
+
+        // An embedded quoted value ends at its quote; anything else runs to the end of the line.
+        const closed = /^(?:"(?:\\.|[^"\\])*"|'[^']*')(?=[\s,;)\]}"'`]|$)/.exec(raw);
+        const quoted = closed && (!isFirst || excludedNext(raw.slice(closed[0].length))) ? closed : null;
+        const value = quoted ? quoted[0] : raw;
+        const bounds = valueBounds(value, format, valueStart > separatorEnd);
+        if (bounds) {
+          mask(lineStart + valueStart + bounds.start, lineStart + valueStart + bounds.end, key);
+          // Still look at what follows: another key whose value continues below, or a comment.
+          if (quoted) {
+            ASSIGNMENT.lastIndex = valueStart + value.length;
+          } else if (first.open.length < 20) {
+            first.open.push(assignment);
+            ASSIGNMENT.lastIndex = separatorEnd;
+          } else {
+            ASSIGNMENT.lastIndex = Math.max(separatorEnd, valueStart + bounds.end);
+          }
+          continue;
+        }
+      }
+      // Restart on the separator so that it can stand before the next key.
+      ASSIGNMENT.lastIndex = colon ? separatorEnd : separatorEnd - 1;
+    }
+    return first;
+  }
+
+  if (format === 'json') {
+    scanCollection(0, undefined);
+    return toLineRanges(text, spans);
+  }
+
+  const lines = [];
+  for (const match of text.matchAll(/([^\r\n]*)(?:\r\n|\r|\n|$)/g)) {
+    lines.push({ start: match.index, text: match[1] });
+  }
+
+  // Where a value stops if its quote or bracket is never closed, for example while it is typed.
+  let unclosedLast = -1;
+  function unclosedEnd(index) {
+    let last = Math.max(index, unclosedLast);
+    while (last + 1 < lines.length && !NEW_ASSIGNMENT.test(lines[last + 1].text)) {
+      last += 1;
+    }
+    unclosedLast = last;
+    return lines[last].start + lines[last].text.length;
+  }
+
+  // Whether the (( at `at` is closed by )) on its line, so that << inside it shifts a number.
+  function isArithmetic(at) {
+    const inside = /(?:"[^"()\r\n]*"|'[^'()\r\n]*'|[^"'\r\n])*/y;
+    inside.lastIndex = at + 2;
+    const line = inside.exec(text.slice(0, at + 1000))[0];
+    let depth = 2;
+    for (let index = 0; index < line.length; index += 1) {
+      depth += line[index] === '(' ? 1 : line[index] === ')' ? -1 : 0;
+      if (depth === 1) {
+        return line[index + 1] === ')';
+      }
+    }
+    return false;
+  }
+
+  // End of a shell word list: a line break outside quotes and parentheses, not escaped.
+  let shellUnclosed = 0;
+  const unquoteMark = (mark) => mark.replace(/"((?:\\.|[^"\\])*\\?)"?|'([^']*)'?|\\(.)/g,
+    (_part, double, single, escaped) => double?.replace(/\\([$`"\\])/g, '$1') ?? single ?? escaped);
+  function shellValueEnd(from) {
+    // Open quotes and parentheses, the innermost last. + stands for one inside (( )).
+    const open = [];
+    let substitution = false;
+    const pending = [];
+    for (let at = from; at < text.length; at += 1) {
+      const char = text[at];
+      const inner = open[open.length - 1];
+      if (pending.length > 0 && (char === '\n' || char === '\r')) {
+        // The text of a here-document is not shell syntax. It ends at a line with only its mark.
+        for (const { tabs, mark } of pending.splice(0)) {
+          const terminator = new RegExp(`[\\r\\n]${tabs ? '\\t*' : ''}${mark.replace(/[^\w]/g, '\\$&')}(?=[\\r\\n)]|$)`, 'g');
+          terminator.lastIndex = at;
+          if (!mark || !terminator.test(text)) {
+            // No such line, for example while the mark is typed: nothing tells where the text ends.
+            return text.length;
+          }
+          at = terminator.lastIndex;
+        }
+        at -= 1;
+      } else if (char === '<' && text[at + 1] === '<' && text[at + 2] !== '<' && text[at - 1] !== '<'
+        && (inner === '(' || inner === '`' || (substitution && inner !== '+'
+          && (format === 'shell' || open.includes('(') || open.includes('`'))))) {
+        const heredoc = /<<(-?)[ \t]*((?:"(?:\\[^\r\n]|[^"\\\r\n])*\\?"?|'[^'\r\n]*'?|\\.|[^\s"'\\;&|<>()])*)/y;
+        heredoc.lastIndex = at;
+        const [opening, tabs, mark] = heredoc.exec(text);
+        pending.push({ tabs, mark: unquoteMark(mark) });
+        at += opening.length - 1;
+      } else if (char === '\\' && inner !== "'") {
+        at += text.startsWith('\r\n', at + 1) ? 2 : 1;
+      } else if (char === inner && /["'`]/.test(char)) {
+        open.pop();
+      } else if (inner === "'") {
+        // Nothing else is special here.
+      } else if (char === '`' || (char === '(' && (inner !== '"' || text[at - 1] === '$'))) {
+        substitution = substitution || inner === '"';
+        if (char === '(' && text[at + 1] === '(' && isArithmetic(at)) {
+          open.push('+', '+');
+          at += 1;
+        } else {
+          open.push(char === '(' && inner === '+' && text[at - 1] !== '$' ? '+' : char);
+        }
+      } else if (inner !== '"') {
+        if (char === '"' || char === "'") {
+          open.push(char);
+        } else if (char === ')' && (inner === '(' || inner === '+')) {
+          open.pop();
+        } else if (char === '#' && /[\s;&|(]/.test(text[at - 1])) {
+          at = endOfLine(at) - 1;
+        } else if (open.length === 0 && (char === '\n' || char === '\r')) {
+          return at;
+        }
+      }
+    }
+    // A lone open quote stops at the next assignment. With a parenthesis or substitution nothing
+    // tells where the value ends, so it is masked to the end.
+    return pending.length === 0 && open.length === 1 && open[0] !== '(' && !substitution ? -1 : text.length;
+  }
+
+  // Where the value that starts at `from` on line `index` ends, which may be on a later line.
+  function continuationEnd(index, from, raw) {
+    // Private keys pasted with or without quotes.
+    const pem = raw.slice(0, findInlineComment(raw, format, true)).indexOf('-----BEGIN ');
+    if (pem !== -1 && !raw.includes('-----END ', pem)) {
+      const footer = text.indexOf('-----END ', from);
+      return footer === -1 ? text.length : endOfLine(footer);
+    }
+
+    if (format === 'shell') {
+      const end = shellUnclosed < 50 ? shellValueEnd(from) : -1;
+      shellUnclosed += end === -1 ? 1 : 0;
+      return end === -1 ? unclosedEnd(index) : end;
+    }
+
+    const triple = /^(?:"""|''')/.exec(raw);
+    const quote = triple ? triple[0] : /^["'`]/.exec(raw)?.[0];
+    if (quote && format !== 'properties') {
+      const escapes = quote[0] === '"' || (!triple && format !== 'yaml' && format !== 'toml');
+      const close = closingQuote(from + quote.length, quote, escapes);
+      if (close !== -1) {
+        // Whatever follows the closing quote is masked too, except a comment.
+        const lineEnd = endOfLine(close);
+        const tailStart = close + quote.length;
+        const tail = text.slice(tailStart, lineEnd);
+        const visible = /^\s*(?:,\s*)?(?:#.*)?$/.test(tail);
+        return visible ? close : lineEnd;
+      }
+      return unclosedEnd(index);
+    }
+
+    if (format !== 'yaml' && format !== 'toml') {
+      let last = index;
+      while (last + 1 < lines.length && /(?:^|[^\\])(?:\\\\)*\\$/.test(lines[last].text)) {
+        last += 1;
+      }
+      return lines[last].start + lines[last].text.length;
+    }
+    return from;
+  }
+
+  // Keys whose value is on the lines below. rule: true masks nested values, false excludes them.
+  const scopes = [];
+  let table;
+  let skipUntil = 0;
+  let continuedUntil = 0;
+  // A shell may source .env files and files without an extension. A here-document there is masked on
+  // top of what the simpler rules mask, and later lines are still read as if it was not there.
+  const sourced = format === 'env' || format === 'unknown';
+  let heredocUntil = 0;
+  // Each unclosed collection is read to the end of the file, so only so many are followed.
+  let unclosedCollections = 0;
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const { start, text: line } = lines[index];
+    if (line.trim() === '') {
+      continue;
+    }
+    if (start < skipUntil) {
+      // Inside a collection that is already masked. Look anyway: a stray quote may have hidden its end.
+      scanAssignments(start, line, false);
+      continue;
+    }
+
+    const commented = /^\s*[#;]/.test(line);
+    const indent = (commented ? /^[\s#;]*/ : /^\s*/).exec(line)[0].length;
+    const content = line.slice(indent);
+    while (scopes.length > 0) {
+      const scope = scopes[scopes.length - 1];
+      if (commented && !scope.commented) {
+        // A comment ends a multi-line value unless it is indented into it, but never a mapping.
+        if (scope.scalar && /^\s*/.exec(line)[0].length <= scope.indent) {
+          scopes.pop();
+          continue;
+        }
+        break;
+      }
+      const inside = indent > scope.indent || (indent === scope.indent && !scope.scalar && /^-(?:\s|$)/.test(content));
+      if (inside && commented === scope.commented) {
+        break;
+      }
+      scopes.pop();
+    }
+    const scope = scopes[scopes.length - 1];
+
+    if (scope?.scalar) {
+      // Literal text: a # is part of it.
+      if (scope.rule) {
+        mask(start + (commented && scope.commented ? indent : 0), start + line.length, scope.key);
+      }
+      continue;
+    }
+
+    const header = !scope && start >= continuedUntil && TABLE.exec(line);
+    if (header) {
+      table = { rule: dottedRule(header[1]), key: header[1].trim() };
+      continue;
+    }
+
+    const enclosing = scope || table;
+    const itemStart = /^(?:-\s+)*/.exec(content)[0].length + indent;
+    if (scope?.rule && !commented && /[[{]/.test(line[itemStart]) && unclosedCollections < 50) {
+      const end = scanCollection(start + itemStart, true, scope.key);
+      if (end !== -1) {
+        skipUntil = end;
+        scanAssignments(end, text.slice(end, Math.max(end, start + line.length)), false);
+        continue;
+      }
+      unclosedCollections += 1;
+    }
+    const spanCount = spans.length;
+    const first = scanAssignments(start, line, enclosing?.rule, enclosing?.key);
+    if (!first) {
+      const note = commented && !scope?.commented && !/^-\s/.test(content);
+      if (scope?.rule && !note) {
+        const bounds = valueBounds(line.slice(itemStart), format);
+        if (bounds && !/^-?$/.test(content.trim())) {
+          mask(start + itemStart + bounds.start, start + itemStart + bounds.end, scope.key);
+          const end = continuationEnd(index, start + itemStart, line.slice(itemStart));
+          if (end > start + line.length) {
+            mask(start + itemStart + bounds.start, end, scope.key);
+          }
+        }
+      }
+      continue;
+    }
+
+    const valueStart = start + first.valueStart;
+    if (/^(?:[&!]\S*\s+)*[[{]/.test(first.raw)
+      && unclosedCollections < 50
+      && (format === 'toml' || (first.colon && colonNests))) {
+      const lineEnd = start + line.length;
+      const lineSpans = spans.splice(spanCount);
+      const end = scanCollection(valueStart + first.raw.search(/[[{]/), first.rule, first.key);
+      unclosedCollections += end === -1 ? 1 : 0;
+      skipUntil = Math.max(end, 0);
+      if (end === -1 || (end > lineEnd && !first.rule)) {
+        spans.push(...lineSpans);
+      } else if (end <= lineEnd) {
+        scanAssignments(end, text.slice(end, lineEnd), false);
+      }
+      continue;
+    }
+
+    if (first.colon && colonNests) {
+      const below = VALUE_BELOW.test(first.raw);
+      // A plain or quoted value continues on deeper lines, so those are masked like a block scalar.
+      if (below || first.rule) {
+        scopes.push({
+          indent: first.keyStart,
+          commented,
+          rule: first.rule,
+          key: first.key,
+          scalar: BLOCK_SCALAR.test(first.raw) ? first.rule !== undefined : Boolean(first.rule) && !below
         });
       }
     }
 
-    lineStart += line.length + 1;
+    if (start >= continuedUntil) {
+      for (const open of first.open) {
+        const openStart = start + open.valueStart;
+        const end = continuationEnd(index, openStart, open.raw);
+        if (end > start + line.length) {
+          mask(openStart, end, open.key);
+          continuedUntil = Math.max(continuedUntil, end);
+        }
+        if (sourced && start >= heredocUntil && shellUnclosed < 50 && HEREDOC.test(open.raw)) {
+          const heredocEnd = shellValueEnd(openStart);
+          shellUnclosed += heredocEnd === -1 ? 1 : 0;
+          mask(openStart, heredocEnd, open.key);
+          heredocUntil = Math.max(heredocUntil, heredocEnd);
+        }
+      }
+    }
   }
 
+  return toLineRanges(text, spans);
+}
+
+// Merges overlapping spans and splits them per line: a decoration shows its mask once, and a click
+// reveals one line.
+function toLineRanges(text, spans) {
+  const ranges = [];
+  spans.sort((left, right) => left.start - right.start || right.end - left.end);
+
+  let covered = 0;
+  for (const { key, start, end } of spans) {
+    let offset = Math.max(start, covered);
+    while (offset < end) {
+      const line = /^[^\r\n]*/.exec(text.slice(offset, end))[0];
+      const lineEnd = offset + line.length;
+      const content = line.trim();
+      if (content) {
+        const contentStart = offset + line.indexOf(content);
+        const previous = ranges[ranges.length - 1];
+        if (previous && previous.end === contentStart) {
+          previous.end += content.length;
+        } else {
+          ranges.push({ key, start: contentStart, end: contentStart + content.length });
+        }
+      }
+      offset = lineEnd + 1;
+    }
+    covered = Math.max(covered, end);
+  }
   return ranges;
 }
 
@@ -184,6 +794,5 @@ module.exports = {
   isFileIncluded,
   matchesFilePattern,
   matchesKey,
-  valueBounds,
-  wildcardToRegExp
+  valueBounds
 };
