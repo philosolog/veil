@@ -70,3 +70,148 @@ test('excluded keys remain visible', () => {
   const ranges = findSecretRanges(text, ['*KEY*'], ['PUBLIC*']);
   assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['hidden']);
 });
+
+// Values to hide contain "zz" and a digit; text that must stay visible contains "vis".
+const DEFAULT_KEYS = require('../package.json').contributes.configuration.properties['veil.keys.include'].default;
+const MASKING_CASES = [
+  ['crlf', '.env', 'API_KEY=zz1\r\nPORT=vis\r\nB_KEY="zz2"\r\n'],
+  ['bom', '.env', '\uFEFFAPI_KEY=zz1'],
+  ['cr-only', '.env', 'API_KEY=zz1\rPORT=vis\rB_KEY=zz2'],
+  ['pem quoted', '.env', 'PRIVATE_KEY="-----BEGIN zz0-----\nzz1\nzz2==\n-----END zz3-----"\nPORT=vis'],
+  ['pem unquoted', '.env', 'PRIVATE_KEY=-----BEGIN zz0-----\nzz1\nzz2==\n-----END zz3-----\nPORT=vis'],
+  ['single multi', '.env', "A_KEY='zz1\nzz2'\nPORT=vis"],
+  ['backtick multi', '.env', "A_KEY=`zz1\nzz2`\nPORT=vis"],
+  ['unclosed typing', '.env', 'A_KEY="zz1\nzz2\nPORT=vis'],
+  ['escaped quote multi', '.env', 'A_KEY="zz1\\"zz2\nzz3"\nPORT=vis'],
+  ['json value', '.env', 'A_KEY={"a":"zz1","b":"zz2"}\nPORT=vis'],
+  ['quoted json value', '.env', "A_KEY='{\"a\":\"zz1\"}'\nPORT=vis"],
+  ['bracket value', '.env', 'A_PASSWORD=[zz1\nPORT=vis'],
+  ['hash first', '.env', 'A_PASSWORD=#zz1'],
+  ['hash/eq inside', '.env', 'A_PASSWORD=zz1#zz2=zz3 # vis'],
+  ['slashes', '.env', 'A_PASSWORD=zz1 //zz2'],
+  ['commented', '.env', '# API_KEY=zz1\n#API_KEY=zz2\nPORT=vis # OLD_KEY=zz3'],
+  ['embedded json', '.env', 'CONFIG={"n":"vis","apiKey":"zz1"}\nC2=\'{"apiKey":"zz2","n":"vis"}\''],
+  ['embedded esc json', '.env', 'CONFIG="{\\"apiKey\\":\\"zz1\\"}"'],
+  ['shell inline', 'a.sh', 'FOO=vis API_KEY=zz1 cmd\ndeclare -x B_KEY=zz2\nexport A=vis C_KEY=zz3'],
+  ['shell cont', 'a.sh', 'A_KEY=zz1\\\nzz2\\\nzz3\nPORT=vis'],
+  ['shell midquote', 'a.sh', 'A_KEY=zz1"zz2\nzz3"\nPORT=vis'],
+  ['+=', 'a.sh', 'A_KEY+=zz1'],
+  ['props cont', 'a.properties', 'a.password=zz1\\\n   zz2\nport=vis'],
+  ['props hash', 'a.properties', 'a.password=zz1 #zz2 //zz3'],
+  ['props array', '.npmrc', 'tokens[]=zz1\n//registry.example/:_authToken=zz2'],
+  ['json 1line', 'a.json', '{"apiKey":"zz1","name":"vis","token":"zz2"}'],
+  ['json second', 'a.json', '{\n "name":"vis","apiKey":"zz1"\n}'],
+  ['json array', 'a.json', '{"tokens":["zz1","zz2"],"n":["vis"]}'],
+  ['json array ml', 'a.json', '{\n"tokens":[\n"zz1",\n"zz2"\n],\n"n":"vis"}'],
+  ['json nested', 'a.json', '{"credentials":{"user":"zz1","p":{"q":["zz2",7]}},"n":"vis"}'],
+  ['json newline value', 'a.json', '{"apiKey":\n  "zz1",\n"n":"vis"}'],
+  ['json esc', 'a.json', '{"apiKey":"zz1\\"zz2, } zz3","n":"vis"}'],
+  ['json esc key', 'a.json', '{"api\\u004bey":"zz1"}'],
+  ['json commented', 'a.jsonc', '{\n// "apiKey": "zz1",\n/* "apiKey": "zz2" */\n"n":"vis"}'],
+  ['json unclosed', 'a.json', '{"apiKey":"zz1\n,"n":"vis"}'],
+  ['json5', 'a.json5', "{apiKey:'zz1',n:'vis'}"],
+  ['json crlf', 'a.json', '{\r\n "apiKey": "zz1",\r\n "n": "vis"\r\n}'],
+  ['yaml list', 'a.yaml', '- password: zz1\n  name: vis\n- - token: zz2'],
+  ['yaml block', 'a.yaml', 'password: |\n  zz1\n\n  zz2: zz3\nname: vis'],
+  ['yaml fold tag', 'a.yaml', 'a:\n  password: !vault |-  # c\n    zz1\n    zz2\n  name: vis'],
+  ['yaml block crlf', 'a.yaml', 'password: >\r\n  zz1\r\n  zz2\r\nname: vis\r\n'],
+  ['yaml plain multi', 'a.yaml', 'password: zz1\n  zz2\nname: vis'],
+  ['yaml next line', 'a.yaml', 'password:\n  zz1\nname: vis'],
+  ['yaml seq', 'a.yaml', 'tokens:\n- zz1\n- "zz2"\nname: vis'],
+  ['yaml seq ind', 'a.yaml', 'x:\n  tokens:\n    - zz1\n  name: vis'],
+  ['yaml nested', 'a.yaml', 'credentials:\n# note\n  user: zz1\n  deep:\n    a: zz2\nname: vis'],
+  ['yaml nested block', 'a.yaml', 'credentials:\n  cert: |\n    zz1: zz2\nname: vis'],
+  ['yaml flow', 'a.yaml', 'tokens: [zz1, "zz2"]\nx: {apiKey: zz3, n: vis}\nname: vis'],
+  ['yaml flow url', 'a.yaml', 'tokens: [https://zz1:zz2@h]\nname: vis'],
+  ['yaml flow ml', 'a.yaml', 'tokens: [\n  zz1,\n  zz2 ]\nname: vis'],
+  ['yaml quoted ml', 'a.yaml', 'password: "zz1\n  zz2"\nname: vis'],
+  ['yaml single dbl', 'a.yaml', "password: 'zz1''zz2\n  zz3'\nname: vis"],
+  ['yaml key space', 'a.yaml', 'secret thing: zz1\nname: vis'],
+  ['compose env', 'a.yml', 'environment:\n  - DB_PASSWORD=zz1\n  - "API_KEY=zz2"\n  - PORT=vis'],
+  ['yaml commented', 'a.yaml', '# password: zz1\n# token: |\n#   zz2\nname: vis'],
+  ['yaml script', 'a.yaml', 'run: |\n  export API_KEY=zz1\nname: vis'],
+  ['toml triple', 'a.toml', 'secret = """\nzz1\nzz2"""\nn = "vis"'],
+  ['toml triple lit', 'a.toml', "secret = '''zz1\nzz2'''\nn = \"vis\""],
+  ['toml arr', 'a.toml', 'tokens = ["zz1",\n  "zz2", # c\n]\nn = "vis"'],
+  ['toml inline', 'a.toml', 'db = { user = "vis", password = "zz1" }\nn = "vis"'],
+  ['toml table', 'a.toml', '[credentials]\nuser = "zz1"\n[other]\nn = "vis"'],
+  ['toml dotted', 'a.toml', 'a."api_key" = "zz1"\na . password = "zz2"'],
+  ['two per line', '.env', 'A_KEY="zz1" B_KEY="zz2"'],
+  ['digit key', '.env', '2FA_SECRET=zz1'],
+  ['k8s key', 'a.yaml', 'example.com/api-key: zz1\nname: vis'],
+  ['yaml flow apostrophe', 'a.yaml', "x: [it's, b]\npassword: zz1\ny: ['vis']"],
+  ['flow stray quote', 'a.yaml', 'x: ["abc]\npassword: zz1\ny: "vis"]'],
+  ['toml string table', 'a.toml', '[credentials]\na = """\n[foo]\n"""\nb = "zz1"'],
+  ['toml arr table', 'a.toml', '[credentials]\na = [\n["zz1"],\n["zz2"]\n]\nb = "zz3"'],
+  ['bash array', 'a.sh', 'A_KEYS=(zz1\n zz2)\nPORT=vis'],
+  ['bash heredoc', 'a.sh', 'A_KEY="$(cat <<EOF\nzz1\nEOF\n)"\nPORT=vis'],
+  ['bash concat', 'a.sh', "A_KEY='zz0'\"zz1\nzz2\"\nPORT=vis"],
+  ['bash crlf cont', 'a.sh', 'A_KEY=zz1\\\r\nzz2\r\nPORT=vis'],
+  ['embedded multi', '.env', 'FOO=vis API_KEY="zz1\nzz2"\nPORT=vis'],
+  ['yaml comment after block', 'a.yaml', 'password: |\n  zz1\n  # zz2\n# vis\nname: vis'],
+  ['yaml commented item', 'a.yaml', 'tokens:\n  # vis note\n  # - zz1\n  - zz2\n'],
+  ['yaml flow comment', 'a.yaml', 'x: {a: vis} # API_KEY: zz1'],
+  ['yaml seq ml quote', 'a.yaml', 'tokens:\n  - "zz1\n    zz2"\n  - zz3\nname: vis'],
+  ['yaml pem', 'a.yaml', 'private_key: "-----BEGIN zz0-----\n  zz1\n  -----END zz2-----"\nname: vis'],
+  ['yaml flow item', 'a.yaml', 'tokens:\n  - {a: zz1, b: [zz2]}\n  - zz3\nname: vis'],
+  ['yaml excl', 'a.yaml', 'x:\n  - password: |\n      zz1\n    name: vis\n  - vis'],
+  ['no ext yaml', 'creds', 'password: |\n  zz1\nname: vis'],
+  ['json array root', 'a.json', '[{"apiKey":"zz1"},{"n":"vis"}]'],
+  ['colon before key', 'a.properties', 'auth:api_key=zz1'],
+  ['quoted subscript', 'a.sh', "CONF['api_key']=\"zz1\"\nCONF[api-key]=zz2\nPORTS[0]=vis"],
+  ['json comment before colon', 'a.jsonc', '{"apiKey" /* c */ : "zz1", "n": "vis"}'],
+  ['toml unclosed above', 'a.toml', 'x = [1\napi_keys = [\n  "zz1"\n]\nn = "vis"'],
+  ['yaml doubled quote', 'a.yaml', "password: 'zz1''\nzz2'\nname: vis"],
+  ['value starts with slashes', 'creds', 'API_KEY = //zz1'],
+  ['yaml unclosed item', 'a.yaml', 'tokens:\n  - [zz1\n  - zz2\n'],
+  ['unicode key', '.env', 'clé_KEY=zz1'],
+];
+
+for (const [name, fileName, text] of MASKING_CASES) {
+  test(`masks every value: ${name}`, () => {
+    const shown = [...text];
+    for (const range of findSecretRanges(text, DEFAULT_KEYS, [], fileName)) {
+      assert.doesNotMatch(text.slice(range.start, range.end), /[\r\n]/, 'a range spans lines');
+      shown.fill('*', range.start, range.end);
+    }
+    const visible = shown.join('');
+    assert.doesNotMatch(visible, /zz\d/);
+    assert.equal(visible.split('vis').length, text.split('vis').length, visible);
+  });
+}
+
+test('an excluded key inside a matching one stays visible', () => {
+  for (const [fileName, text] of [
+    ['a.json', '{"credentials":{"region":"vis","id":"zz1"}}'],
+    ['a.yaml', 'credentials:\n  region: vis\n  id: zz1']
+  ]) {
+    const ranges = findSecretRanges(text, ['*CREDENTIAL*'], ['region'], fileName);
+    assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['zz1']);
+  }
+});
+
+test('patterns that start with a slash or ./ match only that path', () => {
+  for (const pattern of ['/.env', './.env']) {
+    assert.equal(matchesFilePattern('.env', pattern), true);
+    assert.equal(matchesFilePattern('apps/.env', pattern), false);
+  }
+});
+
+test('paths match across separators and letter case', () => {
+  assert.equal(matchesFilePattern('Apps\\Web\\.ENV', 'apps/**/.env'), true);
+  assert.equal(matchesFilePattern('apps/web/x/.env', 'apps/*/.env'), false);
+  assert.equal(matchesFilePattern('apps/webenv', '**/env'), false);
+});
+
+test('long lines and hostile patterns do not stall scanning', () => {
+  const started = Date.now();
+  assert.equal(matchesKey('a'.repeat(200), [`${'*a'.repeat(20)}*b`]), false);
+  for (const fileName of ['.env', 'a.json', 'a.yaml', 'a.toml', 'a.sh']) {
+    findSecretRanges(`keys:${'\n  - "x'.repeat(20000)}`, DEFAULT_KEYS, [], fileName);
+    findSecretRanges(`keys:${'\n  - [x'.repeat(20000)}`, DEFAULT_KEYS, [], fileName);
+    for (const unit of ['a', '"', ' ', '{', '[', '\\', '# ', '\nKEY="', '\nKEY=[', '\nKEY=a\\', '\nkeys:\n  - "', '\n  - [']) {
+      findSecretRanges(unit.repeat(20000), DEFAULT_KEYS, [], fileName);
+    }
+  }
+  assert.ok(Date.now() - started < 10000);
+});
