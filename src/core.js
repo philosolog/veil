@@ -135,6 +135,8 @@ function findInlineComment(value, format, afterSpace) {
   // Only a shell escapes a space outside quotes.
   const shellEscapes = ['env', 'unknown', 'shell'].includes(format);
   let escapedAt = -1;
+  // A shell word may contain a non-breaking space.
+  const space = format === 'shell' ? /[ \t]/ : /\s/;
 
   for (let index = 0; index < value.length; index += 1) {
     const char = value[index];
@@ -158,7 +160,7 @@ function findInlineComment(value, format, afterSpace) {
       quote = char;
       continue;
     }
-    const spaced = index === 0 ? afterSpace : /\s/.test(value[index - 1]) && escapedAt !== index - 1;
+    const spaced = index === 0 ? afterSpace : space.test(value[index - 1]) && escapedAt !== index - 1;
     if (spaced && (char === '#' || (slashComments && index > 0 && char === '/' && value[index + 1] === '/'))) {
       return index;
     }
@@ -466,7 +468,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         const part = /^(?:"(?:\\.|[^"\\])*"|'[^']*')(?=[\s,;)\]}"'`]|$)/.exec(raw);
         const quoted = word > 0 && /^["']/.test(raw) && ((part && !isFirst) || excludedNext(raw.slice(word)));
         const value = quoted ? raw.slice(0, word) : raw;
-        const afterSpace = valueStart > separatorEnd;
+        const afterSpace = valueStart > separatorEnd && (format !== 'shell' || /[ \t]/.test(line[valueStart - 1]));
         let comment;
         if (substituted) {
           // A # inside the word is not a comment.
@@ -566,7 +568,19 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     // What is open, the innermost last: a quote, ( a subshell, $( a parenthesis that belongs to a
     // word, (( arithmetic, ${ an expansion and "${ one inside double quotes.
     // An extensionless file may take the V: in ${V:-a} for a key, so this may start inside one.
-    const open = /\$\{\w+[:=]$/.test(text.slice(Math.max(0, from - 100), from)) ? ['${'] : [];
+    const open = [];
+    // How many of each are open, so that the whole list is never searched.
+    const count = { '"': 0, "'": 0, '`': 0, '(': 0, '$(': 0, '((': 0, '${': 0, '"${': 0 };
+    const push = (kind) => {
+      open.push(kind);
+      count[kind] += 1;
+    };
+    const pop = () => {
+      count[open.pop()] -= 1;
+    };
+    if (/\$\{\w+[:=]$/.test(text.slice(Math.max(0, from - 100), from))) {
+      push('${');
+    }
     let openedAt = from;
     // The first line breaks after it: any, and one that only an open ${ keeps from ending the value.
     let firstBreak = -1;
@@ -575,7 +589,9 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     let unclear = false;
     let quotedCommand = false;
     // What a # means here. 0: part of a word, 1: a comment, 2: a comment after a space.
-    let hash = /[ \t]/.test(text[from - 1]) ? 2 : Number(/\s/.test(text[from - 1]));
+    // A shell word may contain a non-breaking space, but the simple rules take it for a space.
+    const separator = format === 'shell' ? /[ \t\r\n;&|]/ : /[\s;&|]/;
+    let hash = /[ \t]/.test(text[from - 1]) ? 2 : Number(/\s/.test(text[from - 1]) && separator.test(text[from - 1]));
     let dollar = false;
     let note = -1;
     const heredocs = [];
@@ -600,11 +616,10 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         plainBreak = -1;
       } else if (char === '\n' || char === '\r') {
         firstBreak = firstBreak === -1 ? at : firstBreak;
-        if (plainBreak === -1 && open.every((entry) => entry === '${')) {
+        if (plainBreak === -1 && count['${'] === open.length) {
           plainBreak = at;
         }
-        if (at > lastParenthesis && at > lastHeredoc && pending.length === 0
-          && open.some((entry) => entry.endsWith('('))) {
+        if (at > lastParenthesis && at > lastHeredoc && pending.length === 0 && count['('] + count['$('] + count['(('] > 0) {
           // Nothing below can close it, so do not use up the work limit.
           shellBudget -= at - from;
           return { end: wordOnly ? -1 : text.length, closed: false, note: -1, heredocs };
@@ -629,7 +644,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         at -= 1;
       } else if (char === '<' && text[at + 1] === '<' && text[at + 2] !== '<' && text[at - 1] !== '<' && !expansion
         && (['(', '$(', '`'].includes(inner) || (quotedCommand && inner !== '(('
-          && (format === 'shell' || open.some((entry) => ['(', '$(', '`'].includes(entry)))))) {
+          && (format === 'shell' || count['('] + count['$('] + count['`'] > 0)))) {
         const start = /<<(-?)[ \t]*((?:"(?:\\[^\r\n]|[^"\\\r\n])*\\?"?|'[^'\r\n]*'?|\\.|[^\s"'\\;&|<>()])*)/y;
         start.lastIndex = at;
         const [opening, tabs, mark] = start.exec(text);
@@ -640,30 +655,31 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         hash = /[\r\n]/.test(text[at + 1]) ? hashBefore : 0;
         at += text.startsWith('\r\n', at + 1) ? 2 : 1;
       } else if ((char === inner && /["'`]/.test(char)) || (char === '}' && expansion)) {
-        open.pop();
+        pop();
       } else if (inner === "'") {
         // Nothing else is special here.
       } else if (char === '`' || (char === '(' && (afterDollar || (inner !== '"' && !expansion)))) {
         quotedCommand = quotedCommand || inner === '"' || inner === '"${';
         if (char === '(' && text[at + 1] === '(' && isArithmetic(at)) {
-          open.push('((', '((');
+          push('((');
+          push('((');
           at += 1;
         } else if (char === '(' && inner === '((' && !afterDollar) {
-          open.push('((');
+          push('((');
         } else {
-          open.push(char === '`' || (hashBefore && at > from) ? char : '$(');
+          push(char === '`' || (hashBefore && at > from) ? char : '$(');
           hash = 1;
         }
       } else if (char === '{' && afterDollar) {
-        open.push(inner === '"' || inner === '"${' ? '"${' : '${');
+        push(inner === '"' || inner === '"${' ? '"${' : '${');
       } else if (inner === '"') {
         // Nothing else is special here.
       } else if (char === '"' || (char === "'" && inner !== '"${')) {
-        open.push(char);
+        push(char);
       } else if (expansion) {
         unclear = unclear || char === '(' || char === '<';
       } else if (char === ')' && ['(', '$(', '(('].includes(inner)) {
-        open.pop();
+        pop();
         hash = inner === '(' ? 1 : 0;
       } else if (char === '#' && hashBefore && inner !== '((') {
         if (open.length === 0) {
@@ -674,12 +690,12 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         }
         const comment = text.slice(at, Math.min(endOfLine(at), limit));
         // A backtick closes even inside a comment.
-        const backtick = open.includes('`') ? /^(?:\\.|[^\\`])*(?=`)/.exec(comment) : null;
+        const backtick = count['`'] > 0 ? /^(?:\\.|[^\\`])*(?=`)/.exec(comment) : null;
         unclear = unclear || open.length > 0;
         at += (backtick ? backtick[0] : comment).length - 1;
       } else if (open.length === 0 && (char === '\n' || char === '\r' || (wordOnly && /[ \t;]/.test(char)))) {
         return pending.length > 0 ? done(-1, false) : done(at, true);
-      } else if (/[\s;&|]/.test(char)) {
+      } else if (separator.test(char)) {
         hash = char === ' ' || char === '\t' ? 2 : 1;
       }
     }
@@ -694,12 +710,18 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     // A lone open quote stops at the next assignment. With a parenthesis or substitution nothing
     // tells where the value ends, so it is masked to the end.
     unclear = unclear || quotedCommand || pending.length > 0
-      || open.some((entry) => ['(', '$(', '(('].includes(entry) || (entry === '`' && (open.length > 1 || heredocs.length > 0)));
+      || count['('] + count['$('] + count['(('] > 0
+      || (count['`'] > 0 && (open.length > 1 || heredocs.length > 0));
     shellBudget -= limit - from;
     // Lines joined by a \ belong to it in any case.
-    plainBreak = plainBreak === -1 && open.every((entry) => entry === '${') ? limit : plainBreak;
+    plainBreak = plainBreak === -1 && count['${'] === open.length ? limit : plainBreak;
     const certain = Math.max(openedAt, firstBreak === -1 ? limit : firstBreak, plainBreak);
     return { end: unclear ? text.length : unclosedEnd(lineOf(certain)), closed: false, note: -1, heredocs };
+  }
+
+  // Up to where a value that was read is not read again: a note after it may hold another one.
+  function settledEnd(value) {
+    return value.note === -1 ? value.end : lines[lineOf(value.note)].start;
   }
 
   // Where the value that starts at `from` on line `index` ends, which may be on a later line.
@@ -716,7 +738,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
 
     if (format === 'shell') {
       const value = scanShell(from, text.length);
-      return { ...value, settled: value.closed ? value.end : 0 };
+      return { ...value, settled: value.closed ? settledEnd(value) : 0 };
     }
 
     const triple = /^(?:"""|''')/.exec(raw);
@@ -886,7 +908,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
             end = shown;
             mask(openStart, end, open.key);
             // Nothing in a substitution that has its here-document on the first line is read again.
-            const whole = { start: openStart, end: value.end };
+            const whole = { start: openStart, end: settledEnd(value) };
             for (const body of likely && value.closed ? [whole] : value.heredocs) {
               for (let inside = lineOf(body.start) + 1; lines[inside]?.start < body.end; inside += 1) {
                 heredocLines.add(inside);

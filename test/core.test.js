@@ -289,6 +289,8 @@ const MASKING_CASES = [
   ['key inside an expansion', 'creds', ') A_KEY="zz" ${V:-a #zz1}zz2$((1<<x))'],
   ...['', '"'].map((quote) => [`open expansion before a joined line ${quote}`, 'a.sh', `A_KEY=${quote}\${\\\nuser:zz1\nPORT=vis`]),
   ['quoted part in an open expansion', 'a.sh', 'A_KEY=${X "zz0\nb=zz1"\nPORT=vis'],
+  ['non-breaking space in a shell word', 'a.sh', 'A_KEY=\u00a0#zz0$(printf x)\nA_KEY=\u00a0#zz1\nA_KEY=a\u00a0#zz2\nPORT=vis'],
+  ...['.env', 'creds', 'a.sh'].map((file) => ['commented heredoc after a heredoc', file, 'A_KEY=$(cat <<EOF\nzz0\nEOF\n) # B_KEY=$(cat <<TAG\npart=zz1\nTAG\n)\nPORT=vis']),
   ['open expansion that ends the file', 'a.sh', 'A_KEY=${X "zz0\nb=zz1"'],
   ['quoted lines after a substitution', '.env', 'A_KEY=$(x)"zz0\npart=zz1"\nPORT=vis'],
   ['heredoc without end below its substitution', '.env', 'A_KEY=$(cat \\\n  - <<EOF\npart=zz1'],
@@ -341,6 +343,13 @@ test('exclusions hold on shared lines, in collections and in block text', () => 
     const ranges = findSecretRanges(text, ['*KEY*', '*CREDENTIAL*'], ['PUBLIC*'], fileName);
     assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['zz1'], text);
   }
+});
+
+test('deeply nested expansions are read in reasonable time', () => {
+  const started = Date.now();
+  findSecretRanges(`A_KEY=${'${a'.repeat(40000)}"${'\n'.repeat(40000)}`, ['*KEY*'], [], 'a.sh');
+  findSecretRanges(`A_KEY=${'`$('.repeat(2)}${'${a'.repeat(40000)}${'\n<<x'.repeat(40000)}`, ['*KEY*'], [], 'a.sh');
+  assert.ok(Date.now() - started < 2000);
 });
 
 test('a note after a substitution leaves its quotes visible', () => {
