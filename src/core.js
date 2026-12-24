@@ -560,8 +560,8 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
 
   // Reads shell words up to a line break outside quotes and parentheses, or only the first word.
   // closed: whether that end was found (`end` is -1 for a word without one). note: where a comment
-  // after the words starts, or -1. next: where another assignment may start, which is after the
-  // first word on the last line. heredocs: where the texts of here-documents are.
+  // after the words starts, or -1. words: where the words after the first one start, which may be
+  // other assignments. heredocs: where the texts of here-documents are.
   function scanShell(from, limit, wordOnly = false) {
     if (shellBudget <= 0) {
       const rest = { start: from, end: text.length };
@@ -599,12 +599,12 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     let hash = /[ \t]/.test(text[from - 1]) ? 2 : Number(/\s/.test(text[from - 1]) && separator.test(text[from - 1]));
     let dollar = false;
     let note = -1;
-    let next = -1;
+    const words = [];
     const heredocs = [];
     const pending = [];
     const done = (end, closed) => {
       shellBudget -= end === -1 ? limit - from : end - from;
-      return { end, closed, note, next: next === -1 ? end : next, heredocs };
+      return { end, closed, note, words, heredocs };
     };
 
     let at = from;
@@ -616,13 +616,11 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
       const afterDollar = dollar;
       hash = 0;
       dollar = char === '$';
-      if ((char === '\n' || char === '\r') && open.length + pending.length > 0) {
-        next = -1;
-      } else if (next === -1 && open.length === 0 && /[ \t;&|]/.test(char)) {
-        next = at;
-      }
       if (open.length === 0) {
         openedAt = at;
+        if (hashBefore && at > from && /[\p{L}_]/u.test(char)) {
+          words.push(at);
+        }
         firstBreak = -1;
         plainBreak = -1;
       } else if (char === '\n' || char === '\r') {
@@ -738,6 +736,13 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     return { end: unclear ? text.length : unclosedEnd(lineOf(certain)), closed: false, note: -1, heredocs };
   }
 
+  // Up to where only the words that were found can be other assignments. A note may hold any.
+  const wordStarts = new Set();
+  function certainUntil(value) {
+    value.words.forEach((word) => wordStarts.add(word));
+    return value.note === -1 ? value.end : value.note;
+  }
+
   // Where the value that starts at `from` on line `index` ends, which may be on a later line.
   // Values that start before `settled` end with it. After a guessed end, or on the last line of a
   // value with more behind it, another value may start and go on.
@@ -752,7 +757,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
 
     if (format === 'shell') {
       const value = scanShell(from, text.length);
-      return { ...value, settled: value.closed ? value.next : 0 };
+      return { ...value, settled: value.closed ? certainUntil(value) : 0 };
     }
 
     const triple = /^(?:"""|''')/.exec(raw);
@@ -776,7 +781,13 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
       while (last + 1 < lines.length && /(?:^|[^\\])(?:\\\\)*\\$/.test(lines[last].text)) {
         last += 1;
       }
-      return { end: lines[last].start + lines[last].text.length, settled: lines[last].start };
+      const end = lines[last].start + lines[last].text.length;
+      // A shell knows which words on the joined lines are assignments.
+      const value = sourced && last > index ? scanShell(from, text.length) : undefined;
+      joinedUntil = value ? end : joinedUntil;
+      return value?.closed
+        ? { end: Math.max(end, value.end), settled: Math.min(end, certainUntil(value)) }
+        : { end, settled: lines[last].start };
     }
     return { end: from, settled: 0 };
   }
@@ -788,6 +799,8 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
   // Text up to here belongs to a value, so it holds no table header.
   let continuedUntil = 0;
   let settledUntil = 0;
+  // Up to here lines are joined by a \. A quote there may look open, so it never stops later values.
+  let joinedUntil = 0;
   // A shell may source .env files and files without an extension. A here-document there is masked on
   // top of what the simpler rules mask. Its text is still read by those rules, but never as shell
   // code: for each line, up to where that is.
@@ -901,44 +914,44 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     }
 
     const lineEnd = start + line.length;
-    if (lineEnd >= settledUntil) {
-      // Set by the lines above. Values on the same line do not stop each other.
-      const settledAbove = settledUntil;
-      for (const open of first.open) {
-        const openStart = start + open.valueStart;
-        if (openStart < settledAbove) {
-          continue;
-        }
-        const { end: valueEnd, settled, note = -1 } = continuationEnd(index, openStart, open.raw);
-        let end = valueEnd;
-        if (end > lineEnd) {
-          end = note === -1 ? end : note;
+    // Set by the lines above. Values on the same line do not stop each other.
+    const settledAbove = settledUntil;
+    const joined = start < joinedUntil;
+    for (const open of first.open) {
+      const openStart = start + open.valueStart;
+      const isWord = wordStarts.has(start + open.keyStart);
+      if (openStart < settledAbove && !isWord) {
+        continue;
+      }
+      const { end: valueEnd, settled, note = -1 } = continuationEnd(index, openStart, open.raw);
+      let end = valueEnd;
+      if (end > lineEnd) {
+        end = note === -1 ? end : note;
+        mask(openStart, end, open.key);
+        continuedUntil = Math.max(continuedUntil, valueEnd);
+        settledUntil = joined ? settledUntil : Math.max(settledUntil, settled);
+      }
+      if (sourced && format !== 'shell' && (isWord || openStart >= (shellReadUntil.get(index) ?? 0)) && /\$\(|`/.test(open.raw)) {
+        const value = scanShell(openStart, text.length);
+        const shown = value.note === -1 ? value.end : value.note;
+        const likely = HEREDOC.test(text.slice(openStart, Math.min(shown, lineEnd)));
+        // Two values with a literal backtick look like one substitution, so those need a here-document.
+        if (likely || (value.end > lineEnd
+          && (value.heredocs.length > 0 || (value.closed && open.raw.includes('$('))))) {
+          end = shown;
           mask(openStart, end, open.key);
-          continuedUntil = Math.max(continuedUntil, valueEnd);
-          settledUntil = Math.max(settledUntil, settled);
-        }
-        if (sourced && format !== 'shell' && openStart >= (shellReadUntil.get(index) ?? 0) && /\$\(|`/.test(open.raw)) {
-          const value = scanShell(openStart, text.length);
-          const shown = value.note === -1 ? value.end : value.note;
-          const likely = HEREDOC.test(text.slice(openStart, Math.min(shown, lineEnd)));
-          // Two values with a literal backtick look like one substitution, so those need a here-document.
-          if (likely || (value.end > lineEnd
-            && (value.heredocs.length > 0 || (value.closed && open.raw.includes('$('))))) {
-            end = shown;
-            mask(openStart, end, open.key);
-            // Nothing in a substitution that has its here-document on the first line is read again.
-            const whole = { start: openStart, end: value.next };
-            for (const body of likely && value.closed ? [whole] : value.heredocs) {
-              for (let inside = lineOf(body.start) + 1; lines[inside]?.start < body.end; inside += 1) {
-                shellReadUntil.set(inside, Math.max(body.end, shellReadUntil.get(inside) ?? 0));
-              }
+          // Nothing in a substitution that has its here-document on the first line is read again.
+          const whole = { start: openStart, end: likely && value.closed ? certainUntil(value) : 0 };
+          for (const body of likely && value.closed ? [whole] : value.heredocs) {
+            for (let inside = lineOf(body.start) + 1; lines[inside]?.start < body.end; inside += 1) {
+              shellReadUntil.set(inside, Math.max(body.end, shellReadUntil.get(inside) ?? 0));
             }
           }
         }
-        if (end === text.length) {
-          // Everything below is masked.
-          return toLineRanges(text, spans);
-        }
+      }
+      if (end === text.length) {
+        // Everything below is masked.
+        return toLineRanges(text, spans);
       }
     }
   }
