@@ -56,7 +56,7 @@ Veil prevents accidental on-screen disclosure. Values remain in the file and can
 
 ## Develop
 
-Use Node.js 22 or newer.
+Use Node.js 24.5 or newer.
 
 ```sh
 npm install

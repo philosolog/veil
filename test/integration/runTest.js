@@ -31,6 +31,8 @@ async function run(name, launchArgs, expectTrusted) {
     extensionDevelopmentPath: root,
     extensionTestsPath: path.join(__dirname, 'suite.js'),
     extensionTestsEnv: { VEIL_EXPECT_TRUSTED: expectTrusted ? '1' : '0' },
+    // Without this, runTests passes --disable-workspace-trust and every workspace is trusted.
+    enableWorkspaceTrust: !expectTrusted,
     launchArgs: [workspace, '--disable-extensions', ...launchArgs]
   });
 }
@@ -39,7 +41,7 @@ async function main() {
   const userDataDir = restrictedUserDataDir();
   let failed = false;
   try {
-    await run('Trusted workspace', ['--disable-workspace-trust'], true);
+    await run('Trusted workspace', [], true);
     await run('Restricted Mode', [`--user-data-dir=${userDataDir}`], false);
   } catch (error) {
     console.error('Integration tests failed:', error);
