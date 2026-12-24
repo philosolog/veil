@@ -293,11 +293,14 @@ const MASKING_CASES = [
   ...['.env', 'creds', 'a.sh'].map((file) => ['commented heredoc after a heredoc', file, 'A_KEY=$(cat <<EOF\nzz0\nEOF\n) # B_KEY=$(cat <<TAG\npart=zz1\nTAG\n)\nPORT=vis']),
   ...['.env', 'creds', 'a.sh'].flatMap((file) => [
     ['assignment that starts in an expansion', file, 'echo "${A_KEY:=zz0 $(x) #zz1}"\nPORT=vis'],
+    ...['', ' # note'].flatMap((note) => ['; ', ' '].map((gap) =>
+      [`key after a finished value${gap}${note}`, file, `A_KEY=$(cat <<EOF\nzz0\nEOF\n)${gap}B_KEY=-----BEGIN PRIVATE KEY-----${note}\nzz1\n-----END PRIVATE KEY-----\nPORT=vis`])),
     ['quoted heredoc sign before a note', file, "A_KEY=$(cat <<EOF\nzz0\nEOF\n)'literal B_KEY=$(cat <<TAG' # note\nPORT=vis"],
     ['commented heredoc after a quoted one', file, "A_KEY=$(cat <<EOF\nzz0\nEOF\n)'literal B_KEY=$(cat <<TAG' # C_KEY=$(cat <<END\npart=zz1\nEND\n)\nPORT=vis"]
   ]),
   ...['B_KEY=zz0$(x', 'B_KEY="zz0$(x"', "B_KEY=it's$(zz0", 'B_KEY=$(zz0 $(x'].map((value) =>
     [`many literal substitutions before a closed one: ${value}`, '.env', `${`${value}\n`.repeat(3000)}PORT=vis\nLIST=(a)\nMODE=vis`]),
+  ['many literal substitutions before a lone backtick', '.env', `${'B_KEY=zz0$(x\n'.repeat(3000)}PORT=vis\nLIST=(a)\nNOTE=vis\``],
   ['open expansion that ends the file', 'a.sh', 'A_KEY=${X "zz0\nb=zz1"'],
   ['quoted lines after a substitution', '.env', 'A_KEY=$(x)"zz0\npart=zz1"\nPORT=vis'],
   ['heredoc without end below its substitution', '.env', 'A_KEY=$(cat \\\n  - <<EOF\npart=zz1'],
