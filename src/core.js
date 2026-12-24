@@ -227,7 +227,7 @@ const HEREDOC = /(?:(?<!(?:^|[^\\])\\)\$\(|`).*<<|\$\(\s*$/;
 const BLOCK_SCALAR = /^(?:[&!]\S*\s+)*[|>]/;
 const TAGS = /^(?:[&!]\S*[ \t]+)*/;
 // A YAML key and its colon, which a space or the end of the line follows. In a:b and 'a: b' the colon is text.
-const ENTRY = /^(?:[&!]\S*[ \t]+)*(?:"(?:\\.|[^"\\])*"[ \t]*|'(?:''|[^'])*'[ \t]*|[^"'\s#:&!?](?:(?![ \t]#).)*?):(?:[ \t]+|$)/;
+const ENTRY = /^(?:[&!]\S*[ \t]+)*(?:"(?:\\.|[^"\\])*"[ \t]*|'(?:''|[^'])*'[ \t]*|[^"'\s#:&!?[{](?:(?![ \t]#).)*?):(?=[ \t]|$)\s*/;
 
 function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fileName = '') {
   const format = detectFormat(fileName, text);
@@ -296,8 +296,9 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
   }
 
   // Reads one or more JSON values, or a YAML/TOML flow collection, masking the scalars of matching
-  // keys. Returns the end of the collection, or -1 if it is never closed.
-  function scanCollection(from, forced, forcedKey) {
+  // keys. Returns the end of the collection, or -1 if it is never closed. If it is commented out, the
+  // # that starts each line is skipped.
+  function scanCollection(from, forced, forcedKey, commented = false) {
     const json = format === 'json';
     const token = json
       ? /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\(?:\r\n|[\s\S])|[^"\\\r\n])*"?|'(?:\\(?:\r\n|[\s\S])|[^'\\\r\n])*'?|[{}[\],:]|(?:[^\s{}[\],:"'/]|\/(?![/*]))+/g
@@ -313,7 +314,15 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
       const start = match.index;
 
       if (json ? /^\/[/*]/.test(word) : word[0] === '#') {
-        scanComment(start, word);
+        let before = start;
+        while (commented && /[ \t]/.test(text[before - 1])) {
+          before -= 1;
+        }
+        if (commented && /[\r\n]/.test(text[before - 1])) {
+          token.lastIndex = start + /^#+/.exec(word)[0].length;
+        } else {
+          scanComment(start, word);
+        }
       } else if (word === '{' || word === '[') {
         stack.push(current);
         current = { rule: current.value, key: current.valueKey, value: current.value, valueKey: current.valueKey };
@@ -374,8 +383,10 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
           mask(start, start + rest.exec(text)[0].length, current.valueKey);
           token.lastIndex = rest.lastIndex;
         } else if (colonNests && !quote && current.value && textColon.test(text)) {
-          // YAML reads a:"b" as one value.
-          mask(innerStart, innerEnd, current.valueKey);
+          // YAML reads a:"b":c as one value.
+          const rest = /(?:(?![ \t]#)[^,[\]{}\r\n])+/y;
+          rest.lastIndex = start;
+          mask(start, start + rest.exec(text)[0].length, current.valueKey);
         } else if (separator.test(text)) {
           const key = text.slice(innerStart, innerEnd).replace(
             /\\(?:u([\da-f]{4})|x([\da-f]{2})|([\s\S]))/gi,
@@ -424,8 +435,9 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
   function scanTail(from, rule, key) {
     const tail = text.slice(from, endOfLine(from));
     scanAssignments(from, tail, false);
-    if (rule && !/^(?:\s*,)?(?:\s+#|\s*$)/.test(tail)) {
-      mask(from, from + tail.length, key);
+    const end = findInlineComment(tail, format, format === 'toml');
+    if (rule && !/^\s*,?\s*$/.test(tail.slice(0, end))) {
+      mask(from, from + end, key);
     }
   }
 
@@ -944,15 +956,21 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
       && (format === 'toml' || (first.colon && colonNests))) {
       const lineEnd = start + line.length;
       const lineSpans = spans.splice(spanCount);
-      const end = scanCollection(valueStart + first.raw.search(/[[{]/), first.rule, first.key);
+      const end = scanCollection(valueStart + first.raw.search(/[[{]/), first.rule, first.key, commented);
       unclosedCollections += end === -1 ? 1 : 0;
-      skipUntil = Math.max(end, 0);
-      if (end === -1 || (end > lineEnd && !first.rule)) {
+      if (commented && (end === -1 || /[\r\n][ \t]*[^\s#]/.test(text.slice(lineEnd, end)))) {
+        // Not closed inside the comment, so its lines are read one by one.
+        spans.length = spanCount;
         spans.push(...lineSpans);
-      } else if (end <= lineEnd) {
-        scanTail(end, first.rule, first.key);
+      } else {
+        skipUntil = Math.max(end, 0);
+        if (end === -1 || (end > lineEnd && !first.rule)) {
+          spans.push(...lineSpans);
+        } else {
+          scanTail(end, first.rule, first.key);
+        }
+        continue;
       }
-      continue;
     }
 
     if (first.colon && colonNests && !literal) {
