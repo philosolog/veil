@@ -262,6 +262,11 @@ const MASKING_CASES = [
     ['backtick after a quoted word', file, 'export MODE=vis A_KEY="zz0": `zz1'],
     ['joined line before a hash', file, 'A_KEY=$(cat <<EOF\nzz1\nEOF\n)\\\n#zz2\nPORT=vis']
   ]),
+  ...['.env', 'creds', 'a.sh'].flatMap((file) => [
+    ['default value after a substitution', file, 'export MODE=vis A_KEY="$(date)"${VAR:-zz1 zz2}\nPORT=vis'],
+    ['default value with a hash', file, 'A_KEY=$(date <<<x)${VAR:-zz1 #zz2}\nPORT=vis'],
+    ['non-breaking space after a substitution', file, 'export MODE=vis A_KEY="$(date)"zz1\u00a0zz2\nPORT=vis']
+  ]),
   ['two kinds of note', 'creds', 'A_KEY=$(printf zz1) // vis # vis\nPORT=vis'],
   ['shift before a line break', 'a.sh', 'A_KEY=$(echo $((1 << 2))\n)\nPORT=vis'],
   ['shift by a name', 'a.sh', 'A_KEY=$((1 << x))\necho vis\nB_KEY="$((1 << x))"\necho vis'],
@@ -312,12 +317,17 @@ test('a note after a substitution leaves its quotes visible', () => {
   }
 });
 
-test('an excluded key after a substitution stays visible', () => {
+test('an excluded key after a substitution stays visible if the end of the value is certain', () => {
   for (const fileName of ['.env', 'creds', 'a.sh']) {
     for (const start of ['', 'export MODE=vis ']) {
-      const text = `${start}A_KEY="$(printf "one #two")" PUBLIC_KEY=vis`;
-      const ranges = findSecretRanges(text, ['*KEY*'], ['PUBLIC*'], fileName);
-      assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['$(printf "one #two")'], fileName);
+      const masked = (value) => {
+        const text = `${start}A_KEY=${value} PUBLIC_KEY=vis`;
+        const ranges = findSecretRanges(text, ['*KEY*'], ['PUBLIC*'], fileName);
+        return ranges.map((range) => text.slice(range.start, range.end)).join();
+      };
+      assert.equal(masked('"$(date)"'), '$(date)');
+      // Uncertain: rather hide the other key too than show a part of this value.
+      assert.match(masked('"$(printf "one #two")"'), /one #two/);
     }
   }
 });

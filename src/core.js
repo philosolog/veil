@@ -226,7 +226,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
   // A shell may read these files.
   const sourced = ['env', 'unknown', 'shell'].includes(format);
   // A scan that finds no end reads the whole file, so only so many are made.
-  const failedScans = { likely: 0, other: 0, word: 0 };
+  const failedScans = { likely: 0, other: 0, word: 0, exact: 0 };
   const colonNests = format === 'yaml' || format === 'unknown';
   const spans = [];
   const keyCache = new Map();
@@ -454,16 +454,19 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         }
 
         // An embedded quoted value ends at its quote; anything else runs to the end of the line.
+        // The rest of the line is only left out if the first quoted part already looks complete.
+        const part = /^(?:"(?:\\.|[^"\\])*"|'[^']*')(?=[\s,;)\]}"'`]|$)/.exec(raw);
+        const complete = part && (!isFirst || excludedNext(raw.slice(part[0].length)));
         const closed = /^(?:"(?:\\.|[^"\\])*"|'[^']*')+(?=["'`]?(?:[\s,;)\]}]|$))/.exec(raw);
-        let end = closed?.[0].length;
+        let end = complete ? closed?.[0].length : -1;
         let word = false;
-        if (sourced && /^["']/.test(raw) && SUBSTITUTION.test(raw)) {
+        if (complete && sourced && SUBSTITUTION.test(raw)) {
           // Only the shell scanner knows where a word with a substitution ends.
           const wordEnd = shellWordEnd(lineStart + valueStart) - lineStart - valueStart;
           word = wordEnd < 0 || SUBSTITUTION.test(raw.slice(0, wordEnd));
           end = word ? wordEnd : end;
         }
-        const quoted = end > 0 && end <= raw.length && (!isFirst || excludedNext(raw.slice(end)));
+        const quoted = end >= part?.[0].length && end <= raw.length;
         const value = quoted ? raw.slice(0, end) : raw;
         // A # inside the word is not a comment.
         const trim = value[0] === value[value.length - 1] ? 1 : 0;
@@ -474,8 +477,10 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
           mask(lineStart + valueStart + bounds.start, lineStart + valueStart + bounds.end, key);
           // Still look at what follows: another key whose value continues below, or a comment.
           if (quoted) {
-            ASSIGNMENT.lastIndex = valueStart + value.length;
-          } else if (first.open.length < 20) {
+            ASSIGNMENT.lastIndex = valueStart + part[0].length;
+          } else if (first.open.filter((open) => open.extra === Boolean(complete)).length < 20) {
+            // Extra: looks complete, but may go on. It must not stop later lines from being checked.
+            assignment.extra = Boolean(complete);
             first.open.push(assignment);
             ASSIGNMENT.lastIndex = separatorEnd;
           } else {
@@ -529,17 +534,46 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
   // End of a shell word list: a line break outside quotes and parentheses, not escaped.
   let shellUnclosed = 0;
   let sawHeredoc = false;
+  // Where the plain reading ends. Lines after it are still checked on their own.
+  let plainEnd = -1;
   // Where the note after the value starts, or where the value ends if it has none.
   let noteStart = -1;
   const unquoteMark = (mark) => mark.replace(/"((?:\\.|[^"\\])*\\?)"?|'([^']*)'?|\\(.)/g,
     (_part, double, single, escaped) => double?.replace(/\\([$`"\\])/g, '$1') ?? single ?? escaped);
   function shellWordEnd(from) {
-    const end = failedScans.word < 50 ? shellValueEnd(from, true) : -1;
+    const end = failedScans.word < 50 ? scanShell(from, 'word') : -1;
     failedScans.word += end === -1 || end === text.length ? 1 : 0;
     return end;
   }
 
-  function shellValueEnd(from, wordOnly = false) {
+  // The later of two readings: whether a # after an escaped space or a subshell starts a comment
+  // is easy to get wrong, and masking too much is the safe side.
+  function shellValueEnd(from, index) {
+    const resolve = (end) => (end === -1 && index !== undefined ? unclosedEnd(index) : end);
+    const plain = scanShell(from, 'plain');
+    const plainNote = noteStart;
+    const plainHeredoc = sawHeredoc;
+    plainEnd = resolve(plain);
+    shellUnclosed += index !== undefined && plain === -1 ? 1 : 0;
+    if (failedScans.exact >= 50) {
+      return plainEnd;
+    }
+    const exact = scanShell(from, 'exact');
+    failedScans.exact += exact !== plain && (exact === -1 || exact === text.length) ? 1 : 0;
+    sawHeredoc = sawHeredoc || plainHeredoc;
+    // A note is certain only if both readings agree on it.
+    noteStart = exact === plain && noteStart === plainNote ? noteStart : -1;
+    return Math.max(plainEnd, resolve(exact));
+  }
+
+  function startOfLine(offset) {
+    while (offset > 0 && !/[\r\n]/.test(text[offset - 1])) {
+      offset -= 1;
+    }
+    return offset;
+  }
+
+  function scanShell(from, reading) {
     // Open quotes and parentheses, the innermost last. + stands for one inside (( )).
     const open = [];
     let substitution = false;
@@ -602,11 +636,15 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         } else if (char === ')' && (inner === '(' || inner === '+')) {
           open.pop();
           subshellEnd = inWord.pop() ? subshellEnd : at;
-        } else if (char === '#' && (/[\s;&|(]/.test(text[at - 1]) || subshellEnd === at - 1)
-          && (escapedAt !== at - 1 || text[at - 1] === '\n')) {
-          noteStart = open.length === 0 && escapedAt !== at - 1 ? at : noteStart;
+        } else if (char === '#' && (reading === 'plain'
+          ? /[\s;&|(]/.test(text[at - 1])
+          : (/[\s;&|(]/.test(text[at - 1]) || subshellEnd === at - 1)
+            && (escapedAt !== at - 1 || text[at - 1] === '\n'))) {
+          // Certain only after a real space, and not in ${name:-a #b}, whose braces are not tracked.
+          noteStart = open.length === 0 && escapedAt !== at - 1 && /[ \t]/.test(text[at - 1])
+            && !text.slice(startOfLine(from), at).includes('${') ? at : -1;
           at = endOfLine(at) - 1;
-        } else if (open.length === 0 && (char === '\n' || char === '\r' || (wordOnly && /[\s;]/.test(char)))) {
+        } else if (open.length === 0 && (char === '\n' || char === '\r' || (reading === 'word' && /[ \t;]/.test(char)))) {
           return at;
         }
       }
@@ -626,9 +664,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     }
 
     if (format === 'shell') {
-      const end = shellUnclosed < 50 ? shellValueEnd(from) : -1;
-      shellUnclosed += end === -1 ? 1 : 0;
-      return end === -1 ? unclosedEnd(index) : end;
+      return shellUnclosed < 50 ? shellValueEnd(from, index) : unclosedEnd(index);
     }
 
     const triple = /^(?:"""|''')/.exec(raw);
@@ -664,7 +700,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
   let continuedUntil = 0;
   // A shell may source .env files and files without an extension. A here-document there is masked on
   // top of what the simpler rules mask, and later lines are still read as if it was not there.
-  let heredocUntil = 0;
+  const heredocUntil = { likely: 0, other: 0 };
   // Each unclosed collection is read to the end of the file, so only so many are followed.
   let unclosedCollections = 0;
 
@@ -779,10 +815,12 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         const end = continuationEnd(index, openStart, open.raw);
         if (end > start + line.length) {
           mask(openStart, end, open.key);
-          continuedUntil = Math.max(continuedUntil, end);
+          if (!open.extra) {
+            continuedUntil = Math.max(continuedUntil, format === 'shell' ? Math.min(end, plainEnd) : end);
+          }
         }
-        const scans = HEREDOC.test(open.raw) ? 'likely' : 'other';
-        if (sourced && start >= heredocUntil && failedScans[scans] < 50 && SUBSTITUTION.test(open.raw)) {
+        const scans = !open.extra && HEREDOC.test(open.raw) ? 'likely' : 'other';
+        if (sourced && start >= heredocUntil[scans] && failedScans[scans] < 50 && SUBSTITUTION.test(open.raw)) {
           const lineEnd = start + line.length;
           const heredocEnd = shellValueEnd(openStart);
           failedScans[scans] += heredocEnd === -1 || (heredocEnd === text.length && !sawHeredoc) ? 1 : 0;
@@ -792,10 +830,10 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
           const more = heredocEnd > lineEnd
             ? sawHeredoc || scans === 'likely' || closedBelow
             // On one line, only what a # or // inside the substitution kept visible.
-            : openStart + findInlineComment(open.raw, format, true) < shellWordEnd(openStart);
+            : scans === 'likely' || openStart + findInlineComment(open.raw, format, true) < shellWordEnd(openStart);
           if (more) {
             mask(openStart, valueEnd, open.key);
-            heredocUntil = Math.max(heredocUntil, heredocEnd > lineEnd ? valueEnd : 0);
+            heredocUntil[scans] = Math.max(heredocUntil[scans], plainEnd);
           }
         }
       }
