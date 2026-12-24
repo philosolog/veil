@@ -216,6 +216,8 @@ const NEW_ASSIGNMENT = /^\s*(?:export\s+)?["']?[\p{L}_][\p{L}\p{N}_.-]*["']?\s*[
 const TABLE = /^\s*\[\[?([^[\]]+)\]\]?\s*(?:[#;].*)?$/;
 // YAML tags, anchors and block scalar headers: the value itself is on the following lines.
 const VALUE_BELOW = /^(?:[&!]\S*(?:\s+|$))*(?:#.*|[|>][-+\d]*\s*(?:#.*)?)?$/;
+// A command substitution with a here-document, or one that starts on the next line.
+const HEREDOC = /(?:(?<!(?:^|[^\\])\\)\$\(|`).*<<|\$\(\s*$/;
 const BLOCK_SCALAR = /^(?:[&!]\S*\s+)*[|>]/;
 
 function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fileName = '') {
@@ -532,7 +534,8 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         }
         at -= 1;
       } else if (char === '<' && text[at + 1] === '<' && text[at + 2] !== '<' && text[at - 1] !== '<'
-        && (inner === '(' || inner === '`' || (substitution && inner !== '+'))) {
+        && (inner === '(' || inner === '`' || (substitution && inner !== '+'
+          && (format === 'shell' || open.includes('(') || open.includes('`'))))) {
         const heredoc = /<<(-?)[ \t]*((?:"(?:\\[^\r\n]|[^"\\\r\n])*\\?"?|'[^'\r\n]*'?|\\.|[^\s"'\\;&|<>()])*)/y;
         heredoc.lastIndex = at;
         const [opening, tabs, mark] = heredoc.exec(text);
@@ -615,6 +618,10 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
   let table;
   let skipUntil = 0;
   let continuedUntil = 0;
+  // A shell may source .env files and files without an extension. A here-document there is masked on
+  // top of what the simpler rules mask, and later lines are still read as if it was not there.
+  const sourced = format === 'env' || format === 'unknown';
+  let heredocUntil = 0;
   // Each unclosed collection is read to the end of the file, so only so many are followed.
   let unclosedCollections = 0;
 
@@ -730,6 +737,12 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         if (end > start + line.length) {
           mask(openStart, end, open.key);
           continuedUntil = Math.max(continuedUntil, end);
+        }
+        if (sourced && start >= heredocUntil && shellUnclosed < 50 && HEREDOC.test(open.raw)) {
+          const heredocEnd = shellValueEnd(openStart);
+          shellUnclosed += heredocEnd === -1 ? 1 : 0;
+          mask(openStart, heredocEnd, open.key);
+          heredocUntil = Math.max(heredocUntil, heredocEnd);
         }
       }
     }

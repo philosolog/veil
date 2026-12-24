@@ -183,6 +183,21 @@ const MASKING_CASES = [
   ['json two comments', 'a.jsonc', '{"name": "vis" /* a */, "apiKey" /* b */ : "zz1"}'],
   ['json comment secret', 'a.jsonc', '{"name" // API_KEY=zz1\n: "vis", "n" /* * API_KEY=zz2 */ : "vis"}'],
   ['yaml flow item words', 'a.yaml', 'x: [API_KEY="zz1 zz2, zz3", vis]\ny: [B_KEY=zz4 zz5, vis]'],
+  ...['.env', '.env.local', 'creds'].flatMap((file) => ['\n', '\r\n'].flatMap((eol) => ['<<EOF', "<<'EOF'", '<<-EOF'].flatMap((mark) => {
+    const end = mark === '<<-EOF' ? '\tEOF' : 'EOF';
+    const name = `${JSON.stringify(eol)} ${mark}`;
+    return [
+      [`heredoc ${name}`, file, ['PORT=vis', `A_KEY=$(cat ${mark}`, 'zz1)', 'part="zz2"', ' EOF', 'zz3', end, ')', 'PORT=vis'].join(eol)],
+      [`quoted heredoc ${name}`, file, [`A_KEY="$(cat ${mark}`, 'part="zz1"', '', '# zz2', end, ')"', 'PORT=vis'].join(eol)],
+      [`heredoc without end ${name}`, file, [`export A_KEY=$(cat ${mark}`, 'zz1)', 'part=zz2', ' EOF', 'more=zz3'].join(eol)]
+    ];
+  }))),
+  ['heredoc below its substitution', '.env', 'A_KEY=$(\n  cat <<EOF\nzz1)\npart=zz2\nEOF\n)\nPORT=vis'],
+  ['heredoc in backticks', 'creds', 'A_KEY=`cat <<EOF\nzz1`\npart=zz2\nEOF\n`\nPORT=vis'],
+  ...['.env', 'creds'].map((file) => ['values with <<', file, [
+    'A_KEY=zz1<<EOF', 'PORT=vis', 'B_KEY="zz2 << zz3"', 'PORT=vis', 'C_KEY=<<zz4', 'PORT=vis', "D_KEY='$(zz5 <<EOF'", 'PORT=vis',
+    'E_KEY=$((1 << 2))', 'PORT=vis', 'F_KEY=$(cat <<< zz6)', 'PORT=vis', 'G_KEY=zz7 # $(cat <<EOF', 'PORT=vis', 'H_KEY="zz8$(date) <<"', 'PORT=vis', 'I_KEY="\\$(zz9 <<x"', 'PORT=vis', 'J_KEY="$(echo zz0)"\'<<X\'', 'PORT=vis'
+  ].join('\n')]),
   ['literal heredoc mark', 'a.sh', 'A_KEY="zz0 <<MARKER\npart=zz1\nend"\nPORT=vis'],
   ['heredoc hyphen', 'a.sh', 'A_KEY=$(cat <<EOF-TEXT\npart=zz1)\nq=zz2\nEOF-TEXT\n)\nPORT=vis'],
   ['json array escape', 'creds', '["a\\"b",{"credentials":{"login":"zz1"}}]'],
