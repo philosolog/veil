@@ -561,7 +561,8 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
   // Reads shell words up to a line break outside quotes and parentheses, or only the first word.
   // closed: whether that end was found (`end` is -1 for a word without one). note: where a comment
   // after the words starts, or -1. words: where the words after the first one start, which may be
-  // other assignments. heredocs: where the texts of here-documents are.
+  // other assignments. certain: up to where there are no others, which is the end or any comment.
+  // heredocs: where the texts of here-documents are.
   function scanShell(from, limit, wordOnly = false) {
     if (shellBudget <= 0) {
       const rest = { start: from, end: text.length };
@@ -599,12 +600,13 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     let hash = /[ \t]/.test(text[from - 1]) ? 2 : Number(/\s/.test(text[from - 1]) && separator.test(text[from - 1]));
     let dollar = false;
     let note = -1;
+    let certain = -1;
     const words = [];
     const heredocs = [];
     const pending = [];
     const done = (end, closed) => {
       shellBudget -= end === -1 ? limit - from : end - from;
-      return { end, closed, note, words, heredocs };
+      return { end, closed, note, words, heredocs, certain: certain === -1 ? end : certain };
     };
 
     let at = from;
@@ -618,8 +620,8 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
       dollar = char === '$';
       if (open.length === 0) {
         openedAt = at;
-        if (hashBefore && at > from && /[\p{L}_]/u.test(char)) {
-          words.push(at);
+        if (hashBefore && at > from) {
+          words.push(at + /^-{0,2}/.exec(text.slice(at, at + 2))[0].length);
         }
         firstBreak = -1;
         plainBreak = -1;
@@ -635,6 +637,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         const body = { start: at, end: text.length };
         heredocs.push(body);
         note = -1;
+        certain = -1;
         for (const { tabs, mark } of pending.splice(0)) {
           const terminator = new RegExp(`[\\r\\n]${tabs ? '\\t*' : ''}${mark.replace(/[^\w]/g, '\\$&')}(?=[\\r\\n)]|$)`, 'g');
           terminator.lastIndex = at;
@@ -696,6 +699,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
             return done(at, true);
           }
           note = hashBefore === 2 ? at : -1;
+          certain = at;
         }
         const comment = text.slice(at, Math.min(endOfLine(at), limit));
         // A backtick closes even inside a comment.
@@ -732,16 +736,18 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     }
     // Lines joined by a \ belong to it in any case.
     plainBreak = plainBreak === -1 && count['${'] === open.length ? limit : plainBreak;
-    const certain = Math.max(openedAt, firstBreak === -1 ? limit : firstBreak, plainBreak);
-    return { end: unclear ? text.length : unclosedEnd(lineOf(certain)), closed: false, note: -1, heredocs };
+    const lastSure = Math.max(openedAt, firstBreak === -1 ? limit : firstBreak, plainBreak);
+    return { end: unclear ? text.length : unclosedEnd(lineOf(lastSure)), closed: false, note: -1, heredocs };
   }
 
-  // Up to where only the words that were found can be other assignments. A note may hold any.
   const wordStarts = new Set();
   function certainUntil(value) {
     value.words.forEach((word) => wordStarts.add(word));
-    return value.note === -1 ? value.end : value.note;
+    return value.certain;
   }
+
+  // The last value that went on below its line. Settings on its later lines end where it ends.
+  let read = { index: 0, last: 0, settled: 0 };
 
   // Where the value that starts at `from` on line `index` ends, which may be on a later line.
   // Values that start before `settled` end with it. After a guessed end, or on the last line of a
@@ -756,8 +762,12 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     }
 
     if (format === 'shell') {
+      if (index > read.index && from < read.settled) {
+        return read;
+      }
       const value = scanShell(from, text.length);
-      return { ...value, settled: value.closed ? certainUntil(value) : 0 };
+      read = { index, last: index, end: value.end, note: value.note, settled: value.closed ? certainUntil(value) : 0 };
+      return read;
     }
 
     const triple = /^(?:"""|''')/.exec(raw);
@@ -777,17 +787,26 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     }
 
     if (format !== 'yaml' && format !== 'toml') {
-      let last = index;
+      if (index > read.index && from < read.settled) {
+        return read;
+      }
+      let last = Math.max(index, read.last);
       while (last + 1 < lines.length && /(?:^|[^\\])(?:\\\\)*\\$/.test(lines[last].text)) {
         last += 1;
       }
       const end = lines[last].start + lines[last].text.length;
       // A shell knows which words on the joined lines are assignments.
       const value = sourced && last > index ? scanShell(from, text.length) : undefined;
-      joinedUntil = value ? end : joinedUntil;
-      return value?.closed
-        ? { end: Math.max(end, value.end), settled: Math.min(end, certainUntil(value)) }
-        : { end, settled: lines[last].start };
+      read = value?.closed
+        ? {
+          index,
+          last,
+          end: Math.max(end, value.end),
+          note: value.note > end ? value.note : -1,
+          settled: Math.min(end, certainUntil(value))
+        }
+        : { index, last, end, settled: lines[last].start };
+      return read;
     }
     return { end: from, settled: 0 };
   }
@@ -799,8 +818,6 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
   // Text up to here belongs to a value, so it holds no table header.
   let continuedUntil = 0;
   let settledUntil = 0;
-  // Up to here lines are joined by a \. A quote there may look open, so it never stops later values.
-  let joinedUntil = 0;
   // A shell may source .env files and files without an extension. A here-document there is masked on
   // top of what the simpler rules mask. Its text is still read by those rules, but never as shell
   // code: for each line, up to where that is.
@@ -916,7 +933,8 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     const lineEnd = start + line.length;
     // Set by the lines above. Values on the same line do not stop each other.
     const settledAbove = settledUntil;
-    const joined = start < joinedUntil;
+    // A quote on a line joined by a \ may only look open, so it never stops later values.
+    const joined = sourced && format !== 'shell' && index <= read.last;
     for (const open of first.open) {
       const openStart = start + open.valueStart;
       const isWord = wordStarts.has(start + open.keyStart);
