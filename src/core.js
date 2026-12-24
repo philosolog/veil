@@ -150,7 +150,7 @@ function findInlineComment(value, format, afterSpace) {
       }
       continue;
     }
-    if (char === '"' || char === "'") {
+    if (char === '"' || char === "'" || char === '`') {
       quote = char;
       continue;
     }
@@ -204,7 +204,8 @@ function detectFormat(fileName, text) {
   if (known) {
     return FORMATS[known];
   }
-  return /^\s*(?:\{|\[\s*[{["])/.test(text) ? 'json' : 'unknown';
+  // Not a shell group such as { KEY=x; } or a TOML table such as [[name]].
+  return /^\s*(?:\{\s*(?:["'}/]|[\w$]+\s*:|$)|\[\s*(?:\{|"[^"]*"\s*[,\]]|\[\s*[{["\d]))/.test(text) ? 'json' : 'unknown';
 }
 
 // One key and its separator. The first group is what may stand before a key, so that several
@@ -232,6 +233,18 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         : matchesKey(key, includeKeyPatterns) || undefined);
     }
     return keyCache.get(key);
+  }
+
+  // Rule for a TOML name: the closest of the name itself and the tables it is in.
+  function dottedRule(name) {
+    const parts = name.replace(/["']/g, '').split('.').map((part) => part.trim());
+    for (let count = Math.min(parts.length, 50); count > 0; count -= 1) {
+      const rule = keyRule(parts.slice(0, count).join('.')) ?? keyRule(parts[count - 1]);
+      if (rule !== undefined) {
+        return rule;
+      }
+    }
+    return undefined;
   }
 
   function mask(start, end, key) {
@@ -265,7 +278,9 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     const json = format === 'json';
     const token = json
       ? /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\(?:\r\n|[\s\S])|[^"\\\r\n])*"?|'(?:\\(?:\r\n|[\s\S])|[^'\\\r\n])*'?|[{}[\],:]|(?:[^\s{}[\],:"'/]|\/(?![/*]))+/g
-      : /#[^\r\n]*|"""|'''|["'{}[\],=]|:(?=[\s"'{[]|$)|(?:[^\s{}[\],:="']|:(?=[^\s"'{[]))(?:[^\s{}[\],:=]|:(?=[^\s"'{[]))*/g;
+      : format === 'toml'
+        ? /#[^\r\n]*|"""|'''|["'{}[\],=]|:(?=[\s"'{[]|$)|(?:[^\s{}[\],:="']|:(?=[^\s"'{[]))(?:[^\s{}[\],:=]|:(?=[^\s"'{[]))*/g
+        : /#[^\r\n]*|"""|'''|["'{}[\],]|:(?=[\s"'{[]|$)|(?:[^\s{}[\],:"']|:(?=[^\s"'{[]))(?:[^\s{}[\],:]|:(?=[^\s"'{[]))*/g;
     const stack = [];
     let current = { rule: forced, key: forcedKey, value: forced, valueKey: forcedKey };
     token.lastIndex = from;
@@ -321,23 +336,29 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         }
 
         // A word followed by a separator is a key; any other word is a value.
-        const separator = json ? /\s*(?:\/\*[^*]*\*\/\s*)*:/y : /\s*(?:=|:(?=[\s"'{[]|$))/y;
+        let separator = /\s*:(?=[\s"'{[]|$)/y;
+        if (json) {
+          separator = /\s*(?:\/\*[\s\S]*?\*\/\s*|\/\/[^\r\n]*\s*)*:/y;
+        } else if (format === 'toml') {
+          separator = /\s*=/y;
+        } else if (quote) {
+          separator = /\s*:/y;
+        }
         separator.lastIndex = token.lastIndex;
         if (separator.test(text)) {
-          let key = text.slice(innerStart, innerEnd);
-          if (key.includes('\\')) {
-            try {
-              key = JSON.parse(`"${key}"`);
-            } catch {
-              // Not a valid escape: match the key as written.
-            }
-          }
+          const key = text.slice(innerStart, innerEnd).replace(
+            /\\(?:u([\da-f]{4})|x([\da-f]{2})|([\s\S]))/gi,
+            (_escape, unicode, hex, char) => char ?? String.fromCharCode(parseInt(unicode || hex, 16))
+          );
           const rule = keyRule(key);
           current.value = rule === undefined ? current.rule : rule;
           current.valueKey = rule === undefined ? current.key : key;
           token.lastIndex = separator.lastIndex;
         } else if (current.value) {
           mask(innerStart, innerEnd, current.valueKey);
+        } else if (!json && !quote && word.includes('=')) {
+          // An item such as KEY=value.
+          scanAssignments(start, word, false);
         }
       }
     }
@@ -350,8 +371,13 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     return lineBreak.exec(text).index;
   }
 
+  function excludedNext(rest) {
+    const next = /^[\s,;]+(?:export\s+)?["']?([\p{L}_][\p{L}\p{N}_.-]*)["']?\s*[=:]/u.exec(rest);
+    return next !== null && keyRule(next[1]) === false;
+  }
+
   // Masks every matching assignment on one line. Returns the first assignment, for nesting, with
-  // the matching one that reaches the end of the line, which may continue below, as `open`.
+  // the matching ones that reach the end of the line, which may continue below, as `open`.
   function scanAssignments(lineStart, line, forced, forcedKey) {
     ASSIGNMENT.lastIndex = 0;
     let first;
@@ -360,14 +386,19 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
       // A subscript is part of the key: tokens[], settings['api_key'].
       let key = match[2] || match[3] || match[4] || match[5];
       const separatorEnd = ASSIGNMENT.lastIndex;
-      const keyStart = match.index + match[1].length;
+      let keyStart = match.index + match[1].length;
       const isFirst = !first;
       let rule = keyRule(key) ?? keyRule(key.replace(/\[.*\]$/, ''));
 
-      if (isFirst && rule === undefined && format !== 'env' && format !== 'shell') {
+      const colon = line[separatorEnd - 1] === ':';
+      if (isFirst && format !== 'env' && format !== 'shell') {
         // YAML and TOML keys may contain spaces or quoted parts.
-        const label = line.slice(0, separatorEnd - 1).replace(/^[\s#;]*(?:-\s+)*/, '').trim();
-        rule = keyRule(label);
+        const labelStart = /^[\s#;]*(?:-\s+)*/.exec(line)[0].length;
+        const label = line.slice(labelStart, separatorEnd - 1).trim();
+        rule = rule ?? keyRule(label) ?? (format === 'toml' ? dottedRule(label) : undefined);
+        if (colon && colonNests) {
+          keyStart = Math.min(keyStart, labelStart);
+        }
       }
       if (isFirst && rule === undefined && forced) {
         rule = true;
@@ -376,26 +407,32 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
 
       const valueStart = separatorEnd + line.slice(separatorEnd).search(/\S|$/);
       const raw = line.slice(valueStart);
-      const colon = line[separatorEnd - 1] === ':';
-      const assignment = { key, rule, keyStart, valueStart, raw, colon, open: undefined };
+      const assignment = { key, rule, keyStart, valueStart, raw, colon, open: [] };
       first = first || assignment;
 
       if (rule) {
         if (colon && colonNests && VALUE_BELOW.test(raw)) {
-          return first;
+          // Still look inside a comment on this line.
+          ASSIGNMENT.lastIndex = separatorEnd;
+          continue;
         }
 
         // An embedded quoted value ends at its quote; anything else runs to the end of the line.
-        const quoted = !isFirst && /^(?:"(?:\\.|[^"\\])*"|'[^']*')(?=[\s,;)\]}"'`]|$)/.exec(raw);
+        const closed = /^(?:"(?:\\.|[^"\\])*"|'[^']*')(?=[\s,;)\]}"'`]|$)/.exec(raw);
+        const quoted = closed && (!isFirst || excludedNext(raw.slice(closed[0].length))) ? closed : null;
         const value = quoted ? quoted[0] : raw;
         const bounds = valueBounds(value, format, valueStart > separatorEnd);
         if (bounds) {
           mask(lineStart + valueStart + bounds.start, lineStart + valueStart + bounds.end, key);
-          if (!quoted) {
-            first.open = first.open || assignment;
+          // Still look at what follows: another key whose value continues below, or a comment.
+          if (quoted) {
+            ASSIGNMENT.lastIndex = valueStart + value.length;
+          } else if (first.open.length < 20) {
+            first.open.push(assignment);
+            ASSIGNMENT.lastIndex = separatorEnd;
+          } else {
+            ASSIGNMENT.lastIndex = Math.max(separatorEnd, valueStart + bounds.end);
           }
-          // Still look at what follows, such as a trailing comment.
-          ASSIGNMENT.lastIndex = valueStart + (quoted ? value.length : bounds.end);
           continue;
         }
       }
@@ -427,17 +464,30 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
   }
 
   // End of a shell word list: a line break outside quotes and parentheses, not escaped.
-  let shellUnclosed = false;
+  let shellUnclosed = 0;
   function shellValueEnd(from) {
     let quote = '';
     let depth = 0;
     for (let at = from; at < text.length; at += 1) {
       const char = text[at];
-      if (char === '\\' && quote !== "'") {
+      if (char === '<' && text[at + 1] === '<' && quote !== "'" && (quote || depth > 0)) {
+        // The text of a here-document is not shell syntax.
+        const heredoc = /<<-?\s*["']?(\w+)["']?[^\r\n]*/y;
+        heredoc.lastIndex = at;
+        const opening = heredoc.exec(text);
+        if (opening) {
+          const terminator = new RegExp(`[\\r\\n][ \\t]*${opening[1]}(?=[ \\t]*(?:[\\r\\n)]|$))`, 'g');
+          terminator.lastIndex = heredoc.lastIndex;
+          if (!terminator.test(text)) {
+            return -1;
+          }
+          at = terminator.lastIndex - 1;
+        }
+      } else if (char === '\\' && quote !== "'") {
         at += text.startsWith('\r\n', at + 1) ? 2 : 1;
       } else if (quote) {
         quote = char === quote ? '' : quote;
-      } else if (char === '"' || char === "'") {
+      } else if (char === '"' || char === "'" || char === '`') {
         quote = char;
       } else if (char === '(') {
         depth += 1;
@@ -455,15 +505,15 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
   // Where the value that starts at `from` on line `index` ends, which may be on a later line.
   function continuationEnd(index, from, raw) {
     // Private keys pasted with or without quotes.
-    const pem = raw.indexOf('-----BEGIN ');
+    const pem = raw.slice(0, findInlineComment(raw, format, true)).indexOf('-----BEGIN ');
     if (pem !== -1 && !raw.includes('-----END ', pem)) {
       const footer = text.indexOf('-----END ', from);
       return footer === -1 ? text.length : endOfLine(footer);
     }
 
     if (format === 'shell') {
-      const end = shellUnclosed ? -1 : shellValueEnd(from);
-      shellUnclosed = end === -1;
+      const end = shellUnclosed < 50 ? shellValueEnd(from) : -1;
+      shellUnclosed += end === -1 ? 1 : 0;
       return end === -1 ? unclosedEnd(index) : end;
     }
 
@@ -533,37 +583,42 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     }
     const scope = scopes[scopes.length - 1];
 
-    if (scope?.rule && scope.scalar) {
-      mask(start + indent, start + line.trimEnd().length, scope.key);
+    if (scope?.scalar) {
+      // Literal text: a # is part of it.
+      if (scope.rule) {
+        mask(start + (commented && scope.commented ? indent : 0), start + line.length, scope.key);
+      }
       continue;
     }
 
     const header = !scope && start >= continuedUntil && TABLE.exec(line);
     if (header) {
-      table = { rule: keyRule(header[1].trim()), key: header[1].trim() };
+      table = { rule: dottedRule(header[1]), key: header[1].trim() };
       continue;
     }
 
     const enclosing = scope || table;
+    const itemStart = /^(?:-\s+)*/.exec(content)[0].length + indent;
+    if (scope?.rule && !commented && /[[{]/.test(line[itemStart]) && unclosedCollections < 50) {
+      const end = scanCollection(start + itemStart, true, scope.key);
+      if (end !== -1) {
+        skipUntil = end;
+        scanAssignments(end, text.slice(end, Math.max(end, start + line.length)), false);
+        continue;
+      }
+      unclosedCollections += 1;
+    }
     const spanCount = spans.length;
     const first = scanAssignments(start, line, enclosing?.rule, enclosing?.key);
     if (!first) {
       const note = commented && !scope?.commented && !/^-\s/.test(content);
       if (scope?.rule && !note) {
-        const item = /^(?:-\s+)*/.exec(content)[0].length;
-        const flow = unclosedCollections < 50 && /^[[{]/.test(content.slice(item)) ? scanCollection(start + indent + item, true, scope.key) : -1;
-        const bounds = flow === -1 && valueBounds(content.slice(item), format);
-        if (flow !== -1) {
-          skipUntil = flow;
-        } else if (/^[[{]/.test(content.slice(item))) {
-          unclosedCollections += 1;
-          mask(start + indent + item, start + line.length, scope.key);
-        } else if (bounds && !/^-?$/.test(content.trim())) {
-          const itemStart = start + indent + item;
-          mask(itemStart + bounds.start, itemStart + bounds.end, scope.key);
-          const end = continuationEnd(index, itemStart, content.slice(item));
+        const bounds = valueBounds(line.slice(itemStart), format);
+        if (bounds && !/^-?$/.test(content.trim())) {
+          mask(start + itemStart + bounds.start, start + itemStart + bounds.end, scope.key);
+          const end = continuationEnd(index, start + itemStart, line.slice(itemStart));
           if (end > start + line.length) {
-            mask(itemStart + bounds.start, end, scope.key);
+            mask(start + itemStart + bounds.start, end, scope.key);
           }
         }
       }
@@ -579,9 +634,9 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
       const end = scanCollection(valueStart + first.raw.search(/[[{]/), first.rule, first.key);
       unclosedCollections += end === -1 ? 1 : 0;
       skipUntil = Math.max(end, 0);
-      if (end === -1 || end > lineEnd) {
+      if (end === -1 || (end > lineEnd && !first.rule)) {
         spans.push(...lineSpans);
-      } else {
+      } else if (end <= lineEnd) {
         scanAssignments(end, text.slice(end, lineEnd), false);
       }
       continue;
@@ -596,17 +651,19 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
           commented,
           rule: first.rule,
           key: first.key,
-          scalar: Boolean(first.rule) && (!below || BLOCK_SCALAR.test(first.raw))
+          scalar: BLOCK_SCALAR.test(first.raw) ? first.rule !== undefined : Boolean(first.rule) && !below
         });
       }
     }
 
-    if (first.open && start >= continuedUntil) {
-      const openStart = start + first.open.valueStart;
-      const end = continuationEnd(index, openStart, first.open.raw);
-      if (end > start + line.length) {
-        mask(openStart, end, first.open.key);
-        continuedUntil = end;
+    if (start >= continuedUntil) {
+      for (const open of first.open) {
+        const openStart = start + open.valueStart;
+        const end = continuationEnd(index, openStart, open.raw);
+        if (end > start + line.length) {
+          mask(openStart, end, open.key);
+          continuedUntil = Math.max(continuedUntil, end);
+        }
       }
     }
   }
@@ -624,11 +681,8 @@ function toLineRanges(text, spans) {
   for (const { key, start, end } of spans) {
     let offset = Math.max(start, covered);
     while (offset < end) {
-      const lineBreak = /[\r\n]/g;
-      lineBreak.lastIndex = offset;
-      const found = lineBreak.exec(text);
-      const lineEnd = found ? Math.min(found.index, end) : end;
-      const line = text.slice(offset, lineEnd);
+      const line = /^[^\r\n]*/.exec(text.slice(offset, end))[0];
+      const lineEnd = offset + line.length;
       const content = line.trim();
       if (content) {
         const contentStart = offset + line.indexOf(content);

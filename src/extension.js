@@ -31,14 +31,15 @@ function includePatterns(config, name) {
 
 function configuration(document) {
   const config = vscode.workspace.getConfiguration('veil', fileUri(document));
+  const maskText = config.get('mask.text');
   return {
-    enabled: config.get('enabled', true),
+    enabled: config.get('enabled', true) !== false,
     includeFiles: includePatterns(config, 'files.include'),
     excludeFiles: patternList(config.get('files.exclude', [])),
     includeKeys: includePatterns(config, 'keys.include'),
     excludeKeys: patternList(config.get('keys.exclude', [])),
-    maskText: String(config.get('mask.text', '••••••••')),
-    hoverReveal: config.get('hover.reveal', false),
+    maskText: typeof maskText === 'string' ? maskText : '••••••••',
+    hoverReveal: config.get('hover.reveal', false) === true,
     showStatusBar: vscode.workspace.getConfiguration('veil').get('statusBar.show', true)
   };
 }
@@ -192,10 +193,6 @@ function updateReveal(event) {
 
 // Runs on every change without a delay, so that a typed or pasted value is not readable meanwhile.
 function updateChangedDocument({ document, contentChanges }) {
-  if (!documentIsProtected(document, configuration(document))) {
-    return;
-  }
-
   // Lines were added or removed at or above a revealed line, so its number may now be another secret's.
   if (revealed && revealed.editor.document === document) {
     const lastRevealed = Math.max(...revealed.lines);
@@ -205,6 +202,9 @@ function updateChangedDocument({ document, contentChanges }) {
     }
   }
 
+  if (!documentIsProtected(document, configuration(document))) {
+    return;
+  }
   for (const editor of vscode.window.visibleTextEditors) {
     if (editor.document === document) {
       updateEditor(editor);
@@ -237,6 +237,7 @@ function activate(context) {
   }));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((event) => {
     if (event.affectsConfiguration('veil')) {
+      revealed = undefined;
       updateVisibleEditors();
     }
   }));

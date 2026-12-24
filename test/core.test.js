@@ -164,6 +164,22 @@ const MASKING_CASES = [
   ['yaml doubled quote', 'a.yaml', "password: 'zz1''\nzz2'\nname: vis"],
   ['value starts with slashes', 'creds', 'API_KEY = //zz1'],
   ['yaml unclosed item', 'a.yaml', 'tokens:\n  - [zz1\n  - zz2\n'],
+  ['backtick with hash', '.env', 'API_KEY=`zz1 #zz2`\nPORT=vis'],
+  ['yaml flow url query', 'a.yaml', 'credentials: {endpoint: https://zz1/p?a=zz2}\nx: [API_KEY=zz3, vis]'],
+  ['json star comment', 'a.jsonc', '{"apiKey" /* * vis */ : "zz1"}'],
+  ['json5 hex key', 'a.json5', "{'api\\x4bey': 'zz1'}"],
+  ['yaml words block', 'a.yaml', 'private credentials: |\n  zz1\n  zz2\nname: vis'],
+  ['shell backtick', 'a.sh', 'A_KEY=`echo\nzz1`\nPORT=vis'],
+  ['heredoc bracket', 'a.sh', 'A_KEY=$(cat <<EOF\nzz1)\nzz2"\nEOF\n)\nPORT=vis'],
+  ['pem in comment', '.env', 'API_KEY=zz1 # -----BEGIN example\nPORT=vis'],
+  ['yaml block hash', 'a.yaml', 'password: |\n  #zz1\n  ;zz2\nname: vis'],
+  ['yaml forced flow item', 'a.yaml', 'credentials:\n  - {region: zz1, id: zz2}\nname: vis'],
+  ['later key continues', '.env', 'A_KEY=zz1 B_KEY="zz2\nzz3"\nPORT=vis'],
+  ['yaml quoted key no space', 'a.yaml', 'x: {"password":zz1,"n":vis}\ncredentials: {"vis":zz2}'],
+  ['yaml header comment', 'a.yaml', 'password: # API_KEY=zz1\n  zz2\ntoken: | # OLD_KEY=zz3\n  zz4\nname: vis'],
+  ['brace group', 'conf', '{ API_KEY="zz1\nzz2" }'],
+  ['toml array table first', 'conf', '[[x]]\npassword = """\nzz1"""\nn = "vis"'],
+  ['toml sub table', 'a.toml', '["credentials"]\na = "zz1"\n[credentials.db]\nb = "zz2"\n[n]\nc = "vis"'],
   ['unicode key', '.env', 'clé_KEY=zz1'],
 ];
 
@@ -190,6 +206,24 @@ test('an excluded key inside a matching one stays visible', () => {
   }
 });
 
+test('exclusions hold on shared lines, in collections and in block text', () => {
+  for (const [fileName, text] of [
+    ['.env', 'PRIVATE_KEY="zz1" PUBLIC_KEY="vis"'],
+    ['a.yaml', 'credentials: {PUBLIC_KEY: vis,\n id: zz1}'],
+    ['a.yaml', 'credentials:\n  - {PUBLIC_KEY: vis, id: zz1}'],
+    ['a.yaml', 'PUBLIC_KEY: |-\n  api_key: vis\napi_key: zz1']
+  ]) {
+    const ranges = findSecretRanges(text, ['*KEY*', '*CREDENTIAL*'], ['PUBLIC*'], fileName);
+    assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['zz1'], text);
+  }
+});
+
+test('an exact table name covers its fields and sub-tables', () => {
+  const text = '["credentials"]\na = "zz1"\n[credentials.db]\nb = "zz2"\n[n]\nc = "vis"';
+  const ranges = findSecretRanges(text, ['credentials'], [], 'a.toml');
+  assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['zz1', 'zz2']);
+});
+
 test('patterns that start with a slash or ./ match only that path', () => {
   for (const pattern of ['/.env', './.env']) {
     assert.equal(matchesFilePattern('.env', pattern), true);
@@ -213,5 +247,7 @@ test('long lines and hostile patterns do not stall scanning', () => {
       findSecretRanges(unit.repeat(20000), DEFAULT_KEYS, [], fileName);
     }
   }
+  findSecretRanges(`{${'"key":"a",'.repeat(50000)}"n":1}`, DEFAULT_KEYS, [], 'a.json');
+  findSecretRanges('A_KEY=a '.repeat(20000), DEFAULT_KEYS, [], '.env');
   assert.ok(Date.now() - started < 10000);
 });

@@ -207,6 +207,25 @@ test('removing a revealed line does not reveal the line that takes its place', (
   extension.deactivate();
 });
 
+test('toggling or changing settings ends a reveal', () => {
+  const { vscode, extension, env } = setup();
+  const click = () => vscode.events.selection.fire({
+    textEditor: env,
+    kind: vscode.TextEditorSelectionChangeKind.Mouse,
+    selections: [{ active: env.document.positionAt(10) }]
+  });
+  click();
+  assert.deepEqual(env.hidden, ['beta']);
+  vscode.registered.get('veil.toggle')();
+  vscode.registered.get('veil.toggle')();
+  assert.deepEqual(env.hidden, ['alpha', 'beta']);
+  click();
+  assert.deepEqual(env.hidden, ['beta']);
+  vscode.events.configuration.fire({ affectsConfiguration: () => true });
+  assert.deepEqual(env.hidden, ['alpha', 'beta']);
+  extension.deactivate();
+});
+
 test('switching editors keeps the decoration type, so masks are never dropped', () => {
   const { vscode, extension, app } = setup();
   vscode.events.activeEditor.fire(app);
@@ -231,7 +250,9 @@ test('the other side of a diff and unsaved files are masked too', () => {
 });
 
 test('settings of the wrong type do not stop masking', () => {
-  const { extension, env } = setup({ 'files.exclude': null, 'keys.exclude': 5, 'files.include': '**/.env' });
+  const { extension, env } = setup({
+    enabled: null, 'files.exclude': null, 'keys.exclude': 5, 'files.include': '**/.env', 'mask.text': { toString: 1 }
+  });
   assert.deepEqual(env.hidden, ['alpha', 'beta']);
   extension.deactivate();
 });
