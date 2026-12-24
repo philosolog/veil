@@ -34,9 +34,11 @@ Add settings at user or workspace level:
 }
 ```
 
-Patterns without a slash match a filename at any depth. Patterns with a slash match the workspace-relative path. `*`, `**`, and `?` wildcards are supported.
+Patterns without a slash match a filename at any depth. Patterns with a slash match the workspace-relative path, so `/.env` is only the one in the workspace root. `*`, `**`, and `?` wildcards are supported.
 
-Use `"veil.keys.include": ["*"]` to mask every parsed value in included files. Veil recognizes common dotenv, shell, properties, JSON, YAML, and TOML assignment forms.
+Use `"veil.keys.include": ["*"]` to mask every parsed value in included files. Veil recognizes common dotenv, shell, properties, JSON, YAML, and TOML assignment forms, including multi-line values and commented-out assignments. When a key matches, everything nested under it is masked, except keys in `veil.keys.exclude`.
+
+Other views of an included file, such as the old side of a diff, are masked too. In a multi-root workspace each folder can have its own settings. In a folder you have not trusted, workspace settings can add files and keys to mask but cannot weaken your own settings.
 
 Click a masked value to reveal it for editing. It stays visible while the cursor remains on that line and is masked again when the cursor leaves or another editor takes focus. Keyboard navigation never reveals a value.
 
@@ -52,7 +54,7 @@ Disable other masking extensions while using Veil so their decorations do not af
 
 ## Security boundary
 
-Veil prevents accidental on-screen disclosure. Values remain in the file and can still be read by extensions, terminals, search, source control, and other processes.
+Veil prevents accidental on-screen disclosure. Values remain in the file and can still be read by extensions, terminals, search, source control, and other processes. Parts of VS Code that Veil cannot decorate can still show them: search results, the Outline view, word suggestions, and the minimap. A value can also be visible for a moment while a file opens or right after you type it.
 
 ## Develop
 

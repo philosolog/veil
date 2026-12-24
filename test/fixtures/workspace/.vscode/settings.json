@@ -1,4 +1,5 @@
 {
   "veil.files.include": ["**/.env", "**/.env.*"],
-  "veil.files.exclude": ["**/.env.example"]
+  "veil.files.exclude": ["**/.env.example"],
+  "veil.hover.reveal": true
 }

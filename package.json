@@ -23,6 +23,15 @@
   ],
   "main": "./src/extension.js",
   "activationEvents": [
+    "onLanguage:dotenv",
+    "onLanguage:ini",
+    "onLanguage:json",
+    "onLanguage:jsonc",
+    "onLanguage:plaintext",
+    "onLanguage:properties",
+    "onLanguage:shellscript",
+    "onLanguage:toml",
+    "onLanguage:yaml",
     "onStartupFinished"
   ],
   "contributes": {
@@ -41,11 +50,13 @@
       "properties": {
         "veil.enabled": {
           "type": "boolean",
+          "scope": "resource",
           "default": true,
           "description": "Enable Veil. Files still must match veil.files.include."
         },
         "veil.files.include": {
           "type": "array",
+          "scope": "resource",
           "items": {
             "type": "string"
           },
@@ -54,6 +65,7 @@
         },
         "veil.files.exclude": {
           "type": "array",
+          "scope": "resource",
           "items": {
             "type": "string"
           },
@@ -62,6 +74,7 @@
         },
         "veil.keys.include": {
           "type": "array",
+          "scope": "resource",
           "items": {
             "type": "string"
           },
@@ -80,6 +93,7 @@
         },
         "veil.keys.exclude": {
           "type": "array",
+          "scope": "resource",
           "items": {
             "type": "string"
           },
@@ -88,11 +102,13 @@
         },
         "veil.mask.text": {
           "type": "string",
+          "scope": "resource",
           "default": "••••••••",
           "description": "Text shown after each visually hidden value."
         },
         "veil.hover.reveal": {
           "type": "boolean",
+          "scope": "resource",
           "default": false,
           "description": "Show the real value on hover. Disabled by default for screen sharing."
         },
@@ -115,7 +131,15 @@
   },
   "capabilities": {
     "untrustedWorkspaces": {
-      "supported": true
+      "supported": "limited",
+      "description": "In an untrusted folder, its settings can add files and keys to mask, but cannot turn masking off, exclude files or keys, change the mask text, or show values on hover.",
+      "restrictedConfigurations": [
+        "veil.enabled",
+        "veil.files.exclude",
+        "veil.keys.exclude",
+        "veil.mask.text",
+        "veil.hover.reveal"
+      ]
     },
     "virtualWorkspaces": false
   }

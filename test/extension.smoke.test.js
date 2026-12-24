@@ -18,7 +18,7 @@ function emitter() {
   return event;
 }
 
-function fakeDocument(relativePath, text) {
+function fakeDocument(relativePath, text, scheme = 'file') {
   const lineStarts = [0];
   for (let index = 0; index < text.length; index += 1) {
     if (text[index] === '\n') {
@@ -27,7 +27,7 @@ function fakeDocument(relativePath, text) {
   }
   const fsPath = `/workspace/${relativePath}`;
   return {
-    uri: { scheme: 'file', path: fsPath, fsPath, toString: () => `file://${fsPath}` },
+    uri: { scheme, path: fsPath, fsPath, toString: () => `${scheme}://${fsPath}` },
     fileName: fsPath,
     relativePath,
     getText: (range) => (range ? text.slice(range.startOffset, range.endOffset) : text),
@@ -60,9 +60,19 @@ function fakeVscode(settings) {
     TextEditorSelectionChangeKind: { Keyboard: 1, Mouse: 2, Command: 3 },
     Range: class { constructor(start, end) { this.start = start; this.end = end; this.startOffset = start.offset; this.endOffset = end.offset; } },
     ThemeColor: class { constructor(id) { this.id = id; } },
-    MarkdownString: class { constructor(value) { this.value = value; } },
+    MarkdownString: class { appendCodeblock(value) { this.value = value; return this; } },
+    Uri: { file: (fsPath) => ({ scheme: 'file', path: fsPath, fsPath }) },
+    decorationTypes: 0,
     workspace: {
-      getConfiguration: () => ({ get: (key, fallback) => (key in settings ? settings[key] : fallback) }),
+      isTrusted: true,
+      getConfiguration: (_section, uri) => {
+        vscode.configuredFor = uri || vscode.configuredFor;
+        return {
+          get: (key, fallback) => (key in settings ? settings[key] : fallback),
+          inspect: (key) => settings.inspect?.[key]
+        };
+      },
+      onDidGrantWorkspaceTrust: emitter(),
       getWorkspaceFolder: () => ({ uri: { path: '/workspace' } }),
       asRelativePath: (uri) => uri.path.replace('/workspace/', ''),
       onDidChangeTextDocument: events.documentChange,
@@ -73,7 +83,7 @@ function fakeVscode(settings) {
       visibleTextEditors: [],
       activeTextEditor: undefined,
       createStatusBarItem: () => ({ show() { this.visible = true; }, hide() { this.visible = false; }, dispose() {} }),
-      createTextEditorDecorationType: () => ({ dispose() {} }),
+      createTextEditorDecorationType: () => { vscode.decorationTypes += 1; return { dispose() {} }; },
       onDidChangeActiveTextEditor: events.activeEditor,
       onDidChangeTextEditorSelection: events.selection,
       onDidChangeVisibleTextEditors: events.visibleEditors
@@ -106,11 +116,13 @@ function loadExtension(vscode) {
   }
 }
 
-function setup() {
+function setup(settings = {}, trusted = true) {
   const vscode = fakeVscode({
     'files.include': ['**/.env'],
-    'keys.include': ['*KEY*', '*PASSWORD*']
+    'keys.include': ['*KEY*', '*PASSWORD*'],
+    ...settings
   });
+  vscode.workspace.isTrusted = trusted;
   const env = fakeEditor(fakeDocument('.env', 'API_KEY=alpha\nPORT=3000\nDB_PASSWORD="beta"\n'));
   const app = fakeEditor(fakeDocument('src/app.js', 'const API_KEY = "gamma";\n'));
   vscode.window.visibleTextEditors = [env, app];
@@ -165,5 +177,81 @@ test('closing a document forgets its masking state', () => {
   assert.equal(api.hiddenCount(env.document.uri), 2);
   vscode.events.documentClose.fire(env.document);
   assert.equal(api.hiddenCount(env.document.uri), 0);
+  extension.deactivate();
+});
+
+test('a changed document is masked again without a delay', () => {
+  const { vscode, extension, env } = setup();
+  env.document = fakeDocument('.env', 'API_KEY=alpha2\n');
+  env.setDecorations = (_type, decorations) => {
+    env.hidden = decorations.map((decoration) => env.document.getText(decoration.range));
+  };
+  vscode.events.documentChange.fire({ document: env.document, contentChanges: [] });
+  assert.deepEqual(env.hidden, ['alpha2']);
+  extension.deactivate();
+});
+
+test('removing a revealed line does not reveal the line that takes its place', () => {
+  const { vscode, extension, env } = setup();
+  vscode.events.selection.fire({
+    textEditor: env,
+    kind: vscode.TextEditorSelectionChangeKind.Mouse,
+    selections: [{ active: env.document.positionAt(10) }]
+  });
+  assert.deepEqual(env.hidden, ['beta']);
+  vscode.events.documentChange.fire({
+    document: env.document,
+    contentChanges: [{ range: { start: { line: 0 }, end: { line: 1 } }, text: '' }]
+  });
+  assert.deepEqual(env.hidden, ['alpha', 'beta']);
+  extension.deactivate();
+});
+
+test('switching editors keeps the decoration type, so masks are never dropped', () => {
+  const { vscode, extension, app } = setup();
+  vscode.events.activeEditor.fire(app);
+  vscode.events.visibleEditors.fire([app]);
+  vscode.registered.get('veil.rescan')();
+  assert.equal(vscode.decorationTypes, 1);
+  extension.deactivate();
+});
+
+test('the other side of a diff and unsaved files are masked too', () => {
+  const { vscode, extension } = setup();
+  const text = 'API_KEY=alpha\n';
+  const git = fakeEditor(fakeDocument('.env.git', text, 'git'));
+  git.document.uri.query = JSON.stringify({ path: '/workspace/.env', ref: '~' });
+  const untitled = fakeEditor(fakeDocument('.env', text, 'untitled'));
+  const other = fakeEditor(fakeDocument('app.js', text, 'git'));
+  other.document.uri.query = 'not json';
+  vscode.window.visibleTextEditors = [git, untitled, other];
+  vscode.registered.get('veil.rescan')();
+  assert.deepEqual([git.hidden, untitled.hidden, other.hidden], [['alpha'], ['alpha'], []]);
+  extension.deactivate();
+});
+
+test('settings of the wrong type do not stop masking', () => {
+  const { extension, env } = setup({ 'files.exclude': null, 'keys.exclude': 5, 'files.include': '**/.env' });
+  assert.deepEqual(env.hidden, ['alpha', 'beta']);
+  extension.deactivate();
+});
+
+test('an untrusted folder can add patterns but not remove the user\'s', () => {
+  const { extension, env } = setup({
+    'files.include': [],
+    'keys.include': ['PORT'],
+    inspect: {
+      'files.include': { defaultValue: [], globalValue: ['**/.env'], workspaceValue: [] },
+      'keys.include': { defaultValue: ['*KEY*', '*PASSWORD*'], workspaceValue: ['PORT'] }
+    }
+  }, false);
+  assert.deepEqual(env.hidden, ['alpha', '3000', 'beta']);
+  extension.deactivate();
+});
+
+test('settings are read for the document, so each folder of a multi-root workspace has its own', () => {
+  const { vscode, extension, api, app } = setup();
+  api.isProtected(app.document);
+  assert.equal(vscode.configuredFor, app.document.uri);
   extension.deactivate();
 });
