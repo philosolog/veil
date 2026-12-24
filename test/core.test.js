@@ -267,6 +267,31 @@ const MASKING_CASES = [
     ['default value with a hash', file, 'A_KEY=$(date <<<x)${VAR:-zz1 #zz2}\nPORT=vis'],
     ['non-breaking space after a substitution', file, 'export MODE=vis A_KEY="$(date)"zz1\u00a0zz2\nPORT=vis']
   ]),
+  ...['.env', 'creds', 'a.sh'].flatMap((file) => [
+    ['quoted hash after many open values', file, `A_KEY=$(cat <<'EOF'\n${'B_KEY="$(x"\n'.repeat(55)}EOF\n)\nA_KEY="$(printf "zz0 #zz1")"\nPORT=vis`],
+    ['joined heredoc after many open values', file, `${'B_KEY=zz0$(x\n'.repeat(55)}# export MODE=dev A_KEY="zz1""$(cat <<EOF\nzz2\nEOF\n)"`],
+    ['note after a joined line', file, `A_KEY=$(cat <<EOF\nzz1\nEOF\n) \\\n# ${file === 'a.sh' ? 'note' : 'vis'}\nPORT=vis`],
+    ['note after a body with a brace', file, `A_KEY=$(cat <<EOF\n\${zz1}\nEOF\n) # ${file === 'a.sh' ? 'note' : 'vis'}\nPORT=vis`],
+    ['note after a closed expansion', file, 'A_KEY=$(cat <<<zz0)${VAR:-zz1 #zz2} # vis\nPORT=vis'],
+    ['key header inside joined quotes', file, 'export MODE=vis A_KEY="zz0""B_KEY=-----BEGIN zz1"\nPORT=vis'],
+    ['assignment inside a heredoc', file, "A_KEY=$(cat <<'EOF'\nB_KEY=$(cat\n<<BOGUS zz1\nEOF\n)\nPORT=vis"],
+    ['heredoc after a stray substitution', file, 'B_KEY="$(x"\n#A_KEY=$(cat <<EOF \n)\n)"\npart=zz1\nEOF'],
+    ['hash after an escaped space', file, 'A_KEY=\\ #zz1\nPORT=vis'],
+    ['value below its quote', file, 'A_KEY="\npart zz1\n"\nPORT=vis'],
+    ['note in backticks', file, 'A_KEY=`date # zz0`\nPORT=vis'],
+    ['heredoc in an open backtick', file, 'A_KEY=`cat <<EOF\npart=zz0\nEOF\npart=zz1'],
+    ['escaped dollar', file, 'A_KEY="\\$(zz1"\nPORT=vis'],
+    ['bracket in an expansion', file, 'A_KEY="$(echo ${X#(} zz1)"\nPORT=vis']
+  ]),
+  ['open quote before a setting', 'a.sh', 'A_KEY=$(cat <<EOF\npart=zz1\nEOF\n)"zz2\nPORT=vis\nMODE=vis'],
+  ['assignment inside a key block', 'a.sh', 'A_KEY=-----BEGIN zz0-----\nB_KEY=$(zz1\n-----END zz2-----\nPORT=vis'],
+  ['assignment in a heredoc after a comment', 'a.sh', 'A_KEY=$( (echo hi)# note )\n  cat <<EOF\nB_KEY=$(cat\n<<BOGUS zz1\nEOF\n)\nPORT=vis'],
+  ['key inside an expansion', 'creds', ') A_KEY="zz" ${V:-a #zz1}zz2$((1<<x))'],
+  ['joined word that goes on below', '.env', 'export MODE=vis A_KEY="zz0"$(x)\\\nzz1\nPORT=vis'],
+  ['value inside a guessed end', 'a.sh', "B_KEY=zz0 \\\n'part=x A_KEY=\"$(cat \\\nPORT=zz1\nzz2)"],
+  ['value after a lone quote', '.env', "B_KEY='\nexport A_KEY=it's zz0 \\\n  zz1\nPORT=vis"],
+  ['subshell in a subshell', 'a.sh', 'A_KEY=$( ( (echo zz0)\necho zz1))\nPORT=vis'],
+  ['negated extglob before a hash', 'a.sh', 'A_KEY=$(printf !(one|zz1)#tag)\nPORT=vis'],
   ['two kinds of note', 'creds', 'A_KEY=$(printf zz1) // vis # vis\nPORT=vis'],
   ['shift before a line break', 'a.sh', 'A_KEY=$(echo $((1 << 2))\n)\nPORT=vis'],
   ['shift by a name', 'a.sh', 'A_KEY=$((1 << x))\necho vis\nB_KEY="$((1 << x))"\necho vis'],
@@ -311,9 +336,11 @@ test('exclusions hold on shared lines, in collections and in block text', () => 
 
 test('a note after a substitution leaves its quotes visible', () => {
   for (const fileName of ['.env', 'creds', 'a.sh']) {
-    const text = 'A_KEY="$(date)" # note';
-    const ranges = findSecretRanges(text, ['*KEY*'], [], fileName);
-    assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['$(date)']);
+    for (const note of ['# note', '# << note']) {
+      const text = `A_KEY="$(date)" ${note}`;
+      const ranges = findSecretRanges(text, ['*KEY*'], [], fileName);
+      assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['$(date)']);
+    }
   }
 });
 
@@ -326,16 +353,18 @@ test('an excluded key after a substitution stays visible if the end of the value
         return ranges.map((range) => text.slice(range.start, range.end)).join();
       };
       assert.equal(masked('"$(date)"'), '$(date)');
-      // Uncertain: rather hide the other key too than show a part of this value.
-      assert.match(masked('"$(printf "one #two")"'), /one #two/);
+      assert.equal(masked('"$(printf "one #two")"'), '$(printf "one #two")');
+      assert.equal(masked('"$(date)"${VAR:-one two}'), '"$(date)"${VAR:-one two}');
     }
   }
 });
 
 test('an excluded key after joined quotes stays visible', () => {
-  const text = 'export MODE=dev A_KEY="first""second" PUBLIC_KEY=shown';
-  const ranges = findSecretRanges(text, ['*KEY*'], ['PUBLIC*'], '.env');
-  assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['first""second']);
+  for (const start of ['', 'export MODE=dev ']) {
+    const text = `${start}A_KEY="first""second" PUBLIC_KEY=shown`;
+    const ranges = findSecretRanges(text, ['*KEY*'], ['PUBLIC*'], '.env');
+    assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['first""second']);
+  }
 });
 
 test('an exact table name covers its fields and sub-tables', () => {
