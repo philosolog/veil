@@ -346,6 +346,24 @@ const MASKING_CASES = [
   ['shift by a name', 'a.sh', 'A_KEY=$((1 << x))\necho vis\nB_KEY="$((1 << x))"\necho vis'],
   ['quoted heredoc sign', 'a.sh', 'A_KEY=$(echo "<<x"\n)\nPORT=vis\nB_KEY=$(echo "a << b" &&\n  echo zz1)\nPORT=vis'],
   ['unicode key', '.env', 'clé_KEY=zz1'],
+  // A colon or = inside a value under a secret key does not make its first part a key.
+  ...['a.yaml', 'creds'].flatMap((file) => [
+    ['quoted', "tokens:\n  - 'zz1: zz2'\n  - \"zz3:zz4\"\nname: vis"],
+    ['plain', 'tokens:\n- zz1:zz2\n- zz3=zz4\n- zz5:zz6: zz7\nname: vis'],
+    ['nested', "tokens:\n  - - zz1:zz2\n    - 'zz3: zz4'\n  - vis:\n      - zz5:zz6\nname: vis"],
+    ['quoted parent key', "\"api tokens\":\n  - zz1:zz2\n'my secret':\n  - 'zz3: zz4'\nname: vis"],
+    ['no list', "token:\n  zz1:zz2\npassword:\n  'zz3: zz4'\nname: vis"],
+    ['commented', "# tokens:\n#   - zz1:zz2\n#   - 'zz3: zz4'\nname: vis"],
+    ['before a note with a colon', 'tokens:\n  - zz1 # vis: note\nname: vis'],
+    ['non-breaking space', 'tokens:\n  - zz1:\u00a0zz2\nname: vis'],
+    ['block text', 'tokens:\n  - |\n    zz1: zz2\n  - !t >2-  # vis\n   zz3: zz4\n  - - |\n     zz5: zz6\nname: vis'],
+    ['block text below', 'token:\n    |\n  zz1: zz2\nname: vis'],
+    ['several lines', "tokens:\n  - 'zz1: zz2\n    zz3: zz4'\n  - zz5:zz6\n    zz7: zz8\nname: vis"],
+    ['tag', "tokens:\n  - !t 'zz1: zz2'\n  - &a !t [zz3:zz4]\ntoken:\n  !t \"zz5\n  zz6: zz7\"\nname: vis"],
+    ['below an unusual key', "credentials:\n  a%: zz1:zz2\n  b%: |\n    zz3: zz4\n  : 'zz5: zz6'\n  c%: 'zz7\n  zz8: zz9'\nname: vis"],
+    ['after a flow list', 'tokens:\n  - [zz1]zz2:zz3\n  - [zz4]#zz5\n  - [zz6] # vis\ntoken: [zz7]zz8:zz9\nx: [vis] vis\nname: vis'],
+    ['flow', "tokens: [zz1:\"zz2\", zz3:'zz4', zz5:zz6, 'zz7: zz8']\nx: {token: zz9:\"zz0\", n: vis}\nname: vis"]
+  ].map(([name, text]) => [`colon in a value, ${file}: ${name}`, file, text])),
 ];
 
 for (const [name, fileName, text] of MASKING_CASES) {
@@ -376,11 +394,18 @@ test('exclusions hold on shared lines, in collections and in block text', () => 
     ['.env', 'PRIVATE_KEY="zz1" PUBLIC_KEY="vis"'],
     ['a.yaml', 'credentials: {PUBLIC_KEY: vis,\n id: zz1}'],
     ['a.yaml', 'credentials:\n  - {PUBLIC_KEY: vis, id: zz1}'],
-    ['a.yaml', 'PUBLIC_KEY: |-\n  api_key: vis\napi_key: zz1']
+    ['a.yaml', 'PUBLIC_KEY: |-\n  api_key: vis\napi_key: zz1'],
+    ['a.yaml', 'credentials:\n  - PUBLIC_KEY: vis\n    "PUBLIC_B": vis\n  -\n    PUBLIC_KEY: vis\n  - zz1']
   ]) {
     const ranges = findSecretRanges(text, ['*KEY*', '*CREDENTIAL*'], ['PUBLIC*'], fileName);
     assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['zz1'], text);
   }
+});
+
+test('an excluded key below an anchor stays visible', () => {
+  const text = 'credentials:\n  - &a\n    PUBLIC_KEY: vis\n    id: zz1:zz2';
+  const ranges = findSecretRanges(text, ['*CREDENTIAL*'], ['PUBLIC*'], 'a.yaml');
+  assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['&a', 'zz1:zz2']);
 });
 
 test('deeply nested expansions are read in reasonable time', () => {
