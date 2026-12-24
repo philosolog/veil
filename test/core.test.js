@@ -180,6 +180,12 @@ const MASKING_CASES = [
   ['brace group', 'conf', '{ API_KEY="zz1\nzz2" }'],
   ['toml array table first', 'conf', '[[x]]\npassword = """\nzz1"""\nn = "vis"'],
   ['toml sub table', 'a.toml', '["credentials"]\na = "zz1"\n[credentials.db]\nb = "zz2"\n[n]\nc = "vis"'],
+  ['json two comments', 'a.jsonc', '{"name": "vis" /* a */, "apiKey" /* b */ : "zz1"}'],
+  ['json comment secret', 'a.jsonc', '{"name" // API_KEY=zz1\n: "vis", "n" /* * API_KEY=zz2 */ : "vis"}'],
+  ['yaml flow item words', 'a.yaml', 'x: [API_KEY="zz1 zz2, zz3", vis]\ny: [B_KEY=zz4 zz5, vis]'],
+  ['literal heredoc mark', 'a.sh', 'A_KEY="zz0 <<MARKER\npart=zz1\nend"\nPORT=vis'],
+  ['heredoc hyphen', 'a.sh', 'A_KEY=$(cat <<EOF-TEXT\npart=zz1)\nq=zz2\nEOF-TEXT\n)\nPORT=vis'],
+  ['json array escape', 'creds', '["a\\"b",{"credentials":{"login":"zz1"}}]'],
   ['unicode key', '.env', 'clé_KEY=zz1'],
 ];
 
@@ -248,6 +254,8 @@ test('long lines and hostile patterns do not stall scanning', () => {
     }
   }
   findSecretRanges(`{${'"key":"a",'.repeat(50000)}"n":1}`, DEFAULT_KEYS, [], 'a.json');
+  findSecretRanges(`{"a"${' // x'.repeat(5000)}\n${'/* * */ '.repeat(5000)}`, DEFAULT_KEYS, [], 'a.json');
+  findSecretRanges(`A_KEY="$(${'<<X '.repeat(20000)}`, DEFAULT_KEYS, [], 'a.sh');
   findSecretRanges('A_KEY=a '.repeat(20000), DEFAULT_KEYS, [], '.env');
   assert.ok(Date.now() - started < 10000);
 });

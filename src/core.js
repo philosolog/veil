@@ -205,7 +205,7 @@ function detectFormat(fileName, text) {
     return FORMATS[known];
   }
   // Not a shell group such as { KEY=x; } or a TOML table such as [[name]].
-  return /^\s*(?:\{\s*(?:["'}/]|[\w$]+\s*:|$)|\[\s*(?:\{|"[^"]*"\s*[,\]]|\[\s*[{["\d]))/.test(text) ? 'json' : 'unknown';
+  return /^\s*(?:\{\s*(?:["'}/]|[\w$]+\s*:|$)|\[\s*(?:\{|"(?:\\.|[^"\\])*"\s*[,\]]|\[\s*[{["\d]))/.test(text) ? 'json' : 'unknown';
 }
 
 // One key and its separator. The first group is what may stand before a key, so that several
@@ -272,6 +272,14 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     return -1;
   }
 
+  function scanComment(start, comment) {
+    let offset = start;
+    for (const line of comment.split(/\r\n|\r|\n/)) {
+      scanAssignments(offset, line, false);
+      offset += line.length + (text.startsWith('\r\n', offset + line.length) ? 2 : 1);
+    }
+  }
+
   // Reads one or more JSON values, or a YAML/TOML flow collection, masking the scalars of matching
   // keys. Returns the end of the collection, or -1 if it is never closed.
   function scanCollection(from, forced, forcedKey) {
@@ -290,11 +298,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
       const start = match.index;
 
       if (json ? /^\/[/*]/.test(word) : word[0] === '#') {
-        let offset = start;
-        for (const line of word.split(/\r\n|\r|\n/)) {
-          scanAssignments(offset, line, false);
-          offset += line.length + (text.startsWith('\r\n', offset + line.length) ? 2 : 1);
-        }
+        scanComment(start, word);
       } else if (word === '{' || word === '[') {
         stack.push(current);
         current = { rule: current.value, key: current.valueKey, value: current.value, valueKey: current.valueKey };
@@ -338,7 +342,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         // A word followed by a separator is a key; any other word is a value.
         let separator = /\s*:(?=[\s"'{[]|$)/y;
         if (json) {
-          separator = /\s*(?:\/\*[\s\S]*?\*\/\s*|\/\/[^\r\n]*\s*)*:/y;
+          separator = /\s*(?:\/\*(?:[^*]|\*(?!\/))*\*\/\s*|\/\/[^\r\n]*[\r\n]\s*)*:/y;
         } else if (format === 'toml') {
           separator = /\s*=/y;
         } else if (quote) {
@@ -353,12 +357,21 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
           const rule = keyRule(key);
           current.value = rule === undefined ? current.rule : rule;
           current.valueKey = rule === undefined ? current.key : key;
+          if (json && separator.lastIndex - token.lastIndex > 2) {
+            scanComment(token.lastIndex, text.slice(token.lastIndex, separator.lastIndex - 1));
+          }
           token.lastIndex = separator.lastIndex;
         } else if (current.value) {
           mask(innerStart, innerEnd, current.valueKey);
         } else if (!json && !quote && word.includes('=')) {
-          // An item such as KEY=value.
-          scanAssignments(start, word, false);
+          // An item such as KEY=value or KEY="a value", up to its closing quote or the next item.
+          const opening = /^[^=]*=(["'])/.exec(word);
+          const close = opening ? closingQuote(start + opening[0].length, opening[1], opening[1] === '"') : -1;
+          const itemEnd = close === -1
+            ? start + /^[^,{}[\]\r\n]*/.exec(text.slice(start, endOfLine(start)))[0].length
+            : close + 1;
+          scanAssignments(start, text.slice(start, itemEnd), false);
+          token.lastIndex = Math.max(token.lastIndex, itemEnd);
         }
       }
     }
@@ -465,27 +478,32 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
 
   // End of a shell word list: a line break outside quotes and parentheses, not escaped.
   let shellUnclosed = 0;
+  let heredocsUnclosed = 0;
   function shellValueEnd(from) {
     let quote = '';
     let depth = 0;
+    let substitution = false;
     for (let at = from; at < text.length; at += 1) {
       const char = text[at];
-      if (char === '<' && text[at + 1] === '<' && quote !== "'" && (quote || depth > 0)) {
+      if (char === '<' && text[at + 1] === '<' && quote !== "'"
+        && (substitution || depth > 0) && heredocsUnclosed < 50) {
         // The text of a here-document is not shell syntax.
-        const heredoc = /<<-?\s*["']?(\w+)["']?[^\r\n]*/y;
+        const heredoc = /<<-?[ \t]*["']?([^\s"'\\;&|<>()]+)["']?[^\r\n]*/y;
         heredoc.lastIndex = at;
         const opening = heredoc.exec(text);
         if (opening) {
-          const terminator = new RegExp(`[\\r\\n][ \\t]*${opening[1]}(?=[ \\t]*(?:[\\r\\n)]|$))`, 'g');
+          const terminator = new RegExp(`[\\r\\n][ \\t]*${opening[1].replace(/[^\w]/g, '\\$&')}(?=[ \\t]*(?:[\\r\\n)]|$))`, 'g');
           terminator.lastIndex = heredoc.lastIndex;
-          if (!terminator.test(text)) {
-            return -1;
+          if (terminator.test(text)) {
+            at = terminator.lastIndex - 1;
+          } else {
+            heredocsUnclosed += 1;
           }
-          at = terminator.lastIndex - 1;
         }
       } else if (char === '\\' && quote !== "'") {
         at += text.startsWith('\r\n', at + 1) ? 2 : 1;
       } else if (quote) {
+        substitution = substitution || (quote === '"' && (char === '`' || (char === '$' && text[at + 1] === '(')));
         quote = char === quote ? '' : quote;
       } else if (char === '"' || char === "'" || char === '`') {
         quote = char;
