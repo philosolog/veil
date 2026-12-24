@@ -189,6 +189,22 @@ const MASKING_CASES = [
   ['heredoc spaced mark', 'a.sh', "A_KEY=$(cat <<'END MARKER'\nzz1)\nzz2\nEND MARKER\n)\nPORT=vis"],
   ['here-strings first', 'a.sh', `A_KEY=$(${'cat <<<x;'.repeat(60)})\nB_KEY=$(cat <<EOF\nzz1)\nzz2\nEOF\n)\nPORT=vis`],
   ['doubled quote, no extension', 'creds', "x: [API_KEY='zz1''zz2']\nname: vis"],
+  ['two heredocs', 'a.sh', "A_KEY=$(cat <<'FIRST END' <<SECOND\npart=zz1\nFIRST END\npart=zz2)\npart=zz3\nSECOND\n)\nPORT=vis"],
+  ['heredoc indented mark', 'a.sh', "A_KEY=$(cat <<'END MARKER'\n\"\n  END MARKER\n)\npart=zz1\nEND MARKER\n)\nPORT=vis"],
+  ['heredoc tab mark', 'a.sh', 'A_KEY=$(cat <<-EOF\n\tpart=zz1)\n\tEOF\n)\nPORT=vis'],
+  ['heredoc mark with bracket', 'a.sh', 'A_KEY=$(cat <<EOF\npart=zz1\nEOF)\nPORT=vis'],
+  ['heredoc after bracket', 'a.sh', 'A_KEY=$(cat <<EOF)\npart=zz1\nEOF\nPORT=vis'],
+  ['shift is no heredoc', 'a.sh', 'A_KEY=$((1 << 2))\nPORT=vis'],
+  ...["'EOF", '"EOF', "EOF'", 'EOF"', "'EOF\"", 'EO', '\\EOF', "'", ''].flatMap((mark) => [
+    [`heredoc mark while typing: ${mark}`, 'a.sh', `A_KEY=$(cat <<${mark}\npart=zz1)\n\npart=zz2\nEOF\n)`],
+    [`quoted heredoc mark while typing: ${mark}`, 'a.sh', `A_KEY="$(cat <<${mark}\npart=zz1)"\n\npart=zz2\nEOF\n)"`]
+  ]),
+  ['literal final quotes', 'creds', "A_KEY='zz1''\nPORT=vis\nLABEL='vis'"],
+  ['yaml final quotes, no extension', 'creds', "password: 'zz1''\n  zz2'\nname: vis"],
+  ['yaml flow after json-like list', 'creds', '["a\\"b",\n{password: https://zz1/p?q=zz2, name: vis}]'],
+  ['json neighbour comments', 'a.jsonc', '{"name" /* API_KEY=zz1 */ /* vis */ : "vis"}'],
+  ['yaml flow stray item quote', 'a.yaml', 'x: [LABEL="vis, {"password":zz1}, two"]'],
+  ['yaml backtick comment', 'a.yaml', 'password: zz1`zz2 # vis\ntoken: `zz3 #zz4`'],
   ['unicode key', '.env', 'clé_KEY=zz1'],
 ];
 
@@ -233,6 +249,12 @@ test('an exact table name covers its fields and sub-tables', () => {
   assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['zz1', 'zz2']);
 });
 
+test('a dot inside a quoted TOML name does not split it', () => {
+  const text = '["a.b"]\nn = "vis"\n[a."c.d"]\nn = "zz1"\n["x.y".a]\nn = "zz2"';
+  const ranges = findSecretRanges(text, ['a'], [], 'a.toml');
+  assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['zz1', 'zz2']);
+});
+
 test('patterns that start with a slash or ./ match only that path', () => {
   for (const pattern of ['/.env', './.env']) {
     assert.equal(matchesFilePattern('.env', pattern), true);
@@ -259,6 +281,8 @@ test('long lines and hostile patterns do not stall scanning', () => {
   findSecretRanges(`{${'"key":"a",'.repeat(50000)}"n":1}`, DEFAULT_KEYS, [], 'a.json');
   findSecretRanges(`{"a"${' // x'.repeat(5000)}\n${'/* * */ '.repeat(5000)}`, DEFAULT_KEYS, [], 'a.json');
   findSecretRanges(`A_KEY="$(${'<<X '.repeat(20000)}`, DEFAULT_KEYS, [], 'a.sh');
+  findSecretRanges('A_KEY=$((1<<x))\n'.repeat(20000), DEFAULT_KEYS, [], 'a.sh');
+  findSecretRanges(`x: [${'a="b, '.repeat(20000)}c]`, DEFAULT_KEYS, [], 'a.yaml');
   findSecretRanges(`x: [${'a=b, '.repeat(50000)}c]`, DEFAULT_KEYS, [], 'a.yaml');
   findSecretRanges('A_KEY=a '.repeat(20000), DEFAULT_KEYS, [], '.env');
   assert.ok(Date.now() - started < 10000);

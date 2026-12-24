@@ -150,7 +150,7 @@ function findInlineComment(value, format, afterSpace) {
       }
       continue;
     }
-    if (char === '"' || char === "'" || char === '`') {
+    if (char === '"' || char === "'" || (char === '`' && (format !== 'yaml' || index === 0))) {
       quote = char;
       continue;
     }
@@ -237,7 +237,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
 
   // Rule for a TOML name: the closest of the name itself and the tables it is in.
   function dottedRule(name) {
-    const parts = name.replace(/["']/g, '').split('.').map((part) => part.trim());
+    const parts = (name.match(/(?:"[^"]*"|'[^']*'|[^."'])+/g) || []).map((part) => part.replace(/["']/g, '').trim());
     for (let count = Math.min(parts.length, 50); count > 0; count -= 1) {
       const rule = keyRule(parts.slice(0, count).join('.')) ?? keyRule(parts[count - 1]);
       if (rule !== undefined) {
@@ -349,7 +349,14 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
           separator = /\s*:/y;
         }
         separator.lastIndex = token.lastIndex;
-        if (separator.test(text)) {
+        if (json && !quote && current.value && /:[ \t]?$/.test(text.slice(Math.max(from, start - 2), start))
+          && text[token.lastIndex] === ':') {
+          // Not JSON: a word right after a colon is a value, such as https://host in YAML.
+          const rest = /[^\s,{}[\]]*/y;
+          rest.lastIndex = start;
+          mask(start, start + rest.exec(text)[0].length, current.valueKey);
+          token.lastIndex = rest.lastIndex;
+        } else if (separator.test(text)) {
           const key = text.slice(innerStart, innerEnd).replace(
             /\\(?:u([\da-f]{4})|x([\da-f]{2})|([\s\S]))/gi,
             (_escape, unicode, hex, char) => char ?? String.fromCharCode(parseInt(unicode || hex, 16))
@@ -358,7 +365,10 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
           current.value = rule === undefined ? current.rule : rule;
           current.valueKey = rule === undefined ? current.key : key;
           if (json && separator.lastIndex - token.lastIndex > 2) {
-            scanComment(token.lastIndex, text.slice(token.lastIndex, separator.lastIndex - 1));
+            const between = text.slice(token.lastIndex, separator.lastIndex - 1);
+            for (const comment of between.matchAll(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g)) {
+              scanComment(token.lastIndex + comment.index, comment[0]);
+            }
           }
           token.lastIndex = separator.lastIndex;
         } else if (current.value) {
@@ -366,7 +376,13 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         } else if (!json && !quote && word.includes('=')) {
           // An item such as KEY=value or KEY="a value", up to its closing quote or the next item.
           const opening = /^[^=]*=(["'])/.exec(word);
-          const close = opening ? closingQuote(start + opening[0].length, opening[1], opening[1] === '"') : -1;
+          let close = opening ? closingQuote(start + opening[0].length, opening[1], opening[1] === '"') : -1;
+          const nextKey = /(["'])[^"'\r\n]*\1\s*:/y;
+          nextKey.lastIndex = Math.max(close, 0);
+          if (close !== -1 && nextKey.test(text)) {
+            // That quote opens the next key, so this one is plain text and the item ends at a comma.
+            close = -1;
+          }
           const item = /[^,{}[\]\r\n]*/y;
           item.lastIndex = start;
           const itemEnd = close === -1 ? start + item.exec(text)[0].length : close + 1;
@@ -483,23 +499,31 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     let quote = '';
     let depth = 0;
     let substitution = false;
+    const pending = [];
     for (let at = from; at < text.length; at += 1) {
       const char = text[at];
-      if (char === '<' && text[at + 1] === '<' && text[at + 2] !== '<' && text[at - 1] !== '<' && quote !== "'"
-        && (substitution || depth > 0) && heredocsUnclosed < 50) {
-        // The text of a here-document is not shell syntax.
-        const heredoc = /<<-?[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"'\\;&|<>()]+))[^\r\n]*/y;
-        heredoc.lastIndex = at;
-        const opening = heredoc.exec(text);
-        if (opening) {
-          const terminator = new RegExp(`[\\r\\n][ \\t]*${(opening[1] || opening[2] || opening[3]).replace(/[^\w]/g, '\\$&')}(?=[ \\t]*(?:[\\r\\n)]|$))`, 'g');
-          terminator.lastIndex = heredoc.lastIndex;
-          if (terminator.test(text)) {
-            at = terminator.lastIndex - 1;
+      if (pending.length > 0 && (char === '\n' || char === '\r')) {
+        // The text of a here-document is not shell syntax. It ends at a line with only its mark.
+        for (const { tabs, mark } of pending.splice(0)) {
+          const terminator = new RegExp(`[\\r\\n]${tabs ? '\\t*' : ''}${mark.replace(/[^\w]/g, '\\$&')}(?=[\\r\\n)]|$)`, 'g');
+          terminator.lastIndex = at;
+          if (mark && heredocsUnclosed < 50 && terminator.test(text)) {
+            at = terminator.lastIndex;
+          } else if (quote || depth > 0) {
+            // No such line, for example while the mark is typed: nothing tells where the text ends.
+            return text.length;
           } else {
             heredocsUnclosed += 1;
           }
         }
+        at -= 1;
+      } else if (char === '<' && text[at + 1] === '<' && text[at + 2] !== '<' && text[at - 1] !== '<' && quote !== "'"
+        && (substitution || depth > 0)) {
+        const heredoc = /<<(-?)[ \t]*((?:"[^"\r\n]*"?|'[^'\r\n]*'?|\\.|[^\s"'\\;&|<>()])*)/y;
+        heredoc.lastIndex = at;
+        const [opening, tabs, mark] = heredoc.exec(text);
+        pending.push({ tabs, mark: mark.replace(/["'\\]/g, '') });
+        at += opening.length - 1;
       } else if (char === '\\' && quote !== "'") {
         at += text.startsWith('\r\n', at + 1) ? 2 : 1;
       } else if (quote) {
@@ -538,6 +562,10 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     const triple = /^(?:"""|''')/.exec(raw);
     const quote = triple ? triple[0] : /^["'`]/.exec(raw)?.[0];
     if (quote && format !== 'properties') {
+      if (format === 'unknown' && /^'[^']*''\s*$/.test(raw)) {
+        // YAML continues after a doubled quote, .properties files do not.
+        return unclosedEnd(index);
+      }
       const escapes = quote[0] === '"' || (!triple && format !== 'yaml' && format !== 'toml');
       const close = closingQuote(from + quote.length, quote, escapes);
       if (close !== -1) {
