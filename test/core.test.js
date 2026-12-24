@@ -245,6 +245,15 @@ const MASKING_CASES = [
   ]),
   ...['.env', 'creds', 'a.sh'].map((file) =>
     ['second value with joined quotes', file, 'export MODE=vis A_KEY="zz0""$(cat <<EOF\nzz1\nEOF\n)"\nPORT=vis']),
+  ...['.env', 'creds', 'a.sh'].map((file) =>
+    ['quoted hash in a substitution', file, 'A_KEY="$(printf "zz0 #zz1")" # vis\nPORT=vis']),
+  ...['.env', 'creds'].flatMap((file) => [
+    ['heredoc after many literal values', file, `${'B_KEY=zz0$(x\n'.repeat(60)}A_KEY=$(cat <<EOF\nzz1\nEOF\n)`],
+    ['substitution over two lines', file, 'A_KEY="$(echo "zz0\npart=zz1")"\nPORT=vis'],
+    ['literal backticks', file, 'A_KEY=zz0`a\nPORT=vis\nB_KEY=zz1`b\nPORT=vis'],
+    ['note after a heredoc', file, 'A_KEY="$(\n  cat <<EOF\nzz1\nEOF\n)" # vis\nPORT=vis']
+  ]),
+  ['extglob before a hash', 'a.sh', 'A_KEY=$(printf @(one|two)#tag)\nPORT=vis'],
   ['shift before a line break', 'a.sh', 'A_KEY=$(echo $((1 << 2))\n)\nPORT=vis'],
   ['shift by a name', 'a.sh', 'A_KEY=$((1 << x))\necho vis\nB_KEY="$((1 << x))"\necho vis'],
   ['quoted heredoc sign', 'a.sh', 'A_KEY=$(echo "<<x"\n)\nPORT=vis\nB_KEY=$(echo "a << b" &&\n  echo zz1)\nPORT=vis'],
@@ -284,6 +293,12 @@ test('exclusions hold on shared lines, in collections and in block text', () => 
     const ranges = findSecretRanges(text, ['*KEY*', '*CREDENTIAL*'], ['PUBLIC*'], fileName);
     assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['zz1'], text);
   }
+});
+
+test('an excluded key after joined quotes stays visible', () => {
+  const text = 'export MODE=dev A_KEY="first""second" PUBLIC_KEY=shown';
+  const ranges = findSecretRanges(text, ['*KEY*'], ['PUBLIC*'], '.env');
+  assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['first""second']);
 });
 
 test('an exact table name covers its fields and sub-tables', () => {
