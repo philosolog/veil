@@ -494,7 +494,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
 
   // Whether the (( at `at` is closed by )) on its line, so that << inside it shifts a number.
   function isArithmetic(at) {
-    const inside = /(?:"[^"()\r\n]*"|[^"'\r\n])*/y;
+    const inside = /(?:"[^"()\r\n]*"|'[^'()\r\n]*'|[^"'\r\n])*/y;
     inside.lastIndex = at + 2;
     const line = inside.exec(text.slice(0, at + 1000))[0];
     let depth = 2;
@@ -540,7 +540,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         at += opening.length - 1;
       } else if (char === '\\' && inner !== "'") {
         at += text.startsWith('\r\n', at + 1) ? 2 : 1;
-      } else if (char === inner && char !== '(') {
+      } else if (char === inner && /["'`]/.test(char)) {
         open.pop();
       } else if (inner === "'") {
         // Nothing else is special here.
@@ -557,7 +557,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
           open.push(char);
         } else if (char === ')' && (inner === '(' || inner === '+')) {
           open.pop();
-        } else if (char === '#' && /[\s;&|()]/.test(text[at - 1])) {
+        } else if (char === '#' && /[\s;&|(]/.test(text[at - 1])) {
           at = endOfLine(at) - 1;
         } else if (open.length === 0 && (char === '\n' || char === '\r')) {
           return at;
