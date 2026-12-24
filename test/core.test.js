@@ -237,6 +237,111 @@ const MASKING_CASES = [
   ['plus signs in arithmetic', 'a.sh', 'A_KEY=$(echo $((1+2+3))\nprintf zz1\n)\nPORT=vis'],
   ['hash after a substitution', 'a.sh', 'A_KEY=$(printf zz0)#"zz1\nzz2"\nPORT=vis'],
   ['shift after a quoted word', 'a.sh', "A_KEY=$(( $(printf '%s' 2) << 3 ))\nPORT=vis\nB_KEY=\"zz1\n3\nzz2\"\nPORT=vis"],
+  ['comment after a subshell', 'a.sh', 'A_KEY=$( (echo hi)# note )\n  printf zz1\n)\nPORT=vis'],
+  ...['.env', 'creds'].flatMap((file) => [
+    ['heredoc below a comment', file, 'A_KEY="$( # note\n  cat <<EOF\npart="zz0"\nzz1\nEOF\n)"\nPORT=vis'],
+    ['heredoc below a command', file, 'A_KEY="$(echo; cat \\\n  <<EOF\npart="zz0"\nzz1\nEOF\n)"\nPORT=vis'],
+    ['note with <<', file, 'A_KEY=$(printf zz1) # << vis\nPORT=vis']
+  ]),
+  ...['.env', 'creds', 'a.sh'].map((file) =>
+    ['second value with joined quotes', file, 'export MODE=vis A_KEY="zz0""$(cat <<EOF\nzz1\nEOF\n)"\nPORT=vis']),
+  ...['.env', 'creds', 'a.sh'].map((file) =>
+    ['quoted hash in a substitution', file, 'A_KEY="$(printf "zz0 #zz1")" # vis\nPORT=vis']),
+  ...['.env', 'creds'].flatMap((file) => [
+    ['heredoc after many literal values', file, `${'B_KEY=zz0$(x\n'.repeat(60)}A_KEY=$(cat <<EOF\nzz1\nEOF\n)`],
+    ['substitution over two lines', file, 'A_KEY="$(echo "zz0\npart=zz1")"\nPORT=vis'],
+    ['literal backticks', file, 'A_KEY=zz0`a\nPORT=vis\nB_KEY=zz1`b\nPORT=vis'],
+    ['note after a heredoc', file, 'A_KEY="$(\n  cat <<EOF\nzz1\nEOF\n)" # vis\nPORT=vis']
+  ]),
+  ['extglob before a hash', 'a.sh', 'A_KEY=$(printf @(one|two)#tag)\nPORT=vis'],
+  ...['.env', 'creds', 'a.sh'].flatMap((file) => [
+    ['joined quotes over two lines', file, 'export MODE=vis A_KEY="zz0""$(printf "\npart=zz1\n")"\nPORT=vis'],
+    ['second value over two lines', file, 'export MODE=vis A_KEY="$(printf "\npart=zz1\n")"\nPORT=vis'],
+    ['escaped space before a hash', file, 'A_KEY=$(cat <<EOF\nzz1\nEOF\n) \\ #zz2\nPORT=vis'],
+    ['open quote after a heredoc', file, 'A_KEY=$(cat <<EOF\npart=zz1\nEOF\n)"zz2'],
+    ['backtick after a quoted word', file, 'export MODE=vis A_KEY="zz0": `zz1'],
+    ['joined line before a hash', file, 'A_KEY=$(cat <<EOF\nzz1\nEOF\n)\\\n#zz2\nPORT=vis']
+  ]),
+  ...['.env', 'creds', 'a.sh'].flatMap((file) => [
+    ['default value after a substitution', file, 'export MODE=vis A_KEY="$(date)"${VAR:-zz1 zz2}\nPORT=vis'],
+    ['default value with a hash', file, 'A_KEY=$(date <<<x)${VAR:-zz1 #zz2}\nPORT=vis'],
+    ['non-breaking space after a substitution', file, 'export MODE=vis A_KEY="$(date)"zz1\u00a0zz2\nPORT=vis']
+  ]),
+  ...['.env', 'creds', 'a.sh'].flatMap((file) => [
+    ['quoted hash after many open values', file, `A_KEY=$(cat <<'EOF'\n${'B_KEY="$(x"\n'.repeat(55)}EOF\n)\nA_KEY="$(printf "zz0 #zz1")"\nPORT=vis`],
+    ['joined heredoc after many open values', file, `${'B_KEY=zz0$(x\n'.repeat(55)}# export MODE=dev A_KEY="zz1""$(cat <<EOF\nzz2\nEOF\n)"`],
+    ['note after a joined line', file, `A_KEY=$(cat <<EOF\nzz1\nEOF\n) \\\n# ${file === 'a.sh' ? 'note' : 'vis'}\nPORT=vis`],
+    ['note after a body with a brace', file, `A_KEY=$(cat <<EOF\n\${zz1}\nEOF\n) # ${file === 'a.sh' ? 'note' : 'vis'}\nPORT=vis`],
+    ['note after a closed expansion', file, 'A_KEY=$(cat <<<zz0)${VAR:-zz1 #zz2} # vis\nPORT=vis'],
+    ['key header inside joined quotes', file, 'export MODE=vis A_KEY="zz0""B_KEY=-----BEGIN zz1"\nPORT=vis'],
+    ['assignment inside a heredoc', file, "A_KEY=$(cat <<'EOF'\nB_KEY=$(cat\n<<BOGUS zz1\nEOF\n)\nPORT=vis"],
+    ['heredoc after a stray substitution', file, 'B_KEY="$(x"\n#A_KEY=$(cat <<EOF \n)\n)"\npart=zz1\nEOF'],
+    ['hash after an escaped space', file, 'A_KEY=\\ #zz1\nPORT=vis'],
+    ['value below its quote', file, 'A_KEY="\npart zz1\n"\nPORT=vis'],
+    ['note in backticks', file, 'A_KEY=`date # zz0`\nPORT=vis'],
+    ['heredoc in an open backtick', file, 'A_KEY=`cat <<EOF\npart=zz0\nEOF\npart=zz1'],
+    ['escaped dollar', file, 'A_KEY="\\$(zz1"\nPORT=vis'],
+    ['bracket in an expansion', file, 'A_KEY="$(echo ${X#(} zz1)"\nPORT=vis']
+  ]),
+  ['open quote before a setting', 'a.sh', 'A_KEY=$(cat <<EOF\npart=zz1\nEOF\n)"zz2\nPORT=vis\nMODE=vis'],
+  ['assignment inside a key block', 'a.sh', 'A_KEY=-----BEGIN zz0-----\nB_KEY=$(zz1\n-----END zz2-----\nPORT=vis'],
+  ['assignment in a heredoc after a comment', 'a.sh', 'A_KEY=$( (echo hi)# note )\n  cat <<EOF\nB_KEY=$(cat\n<<BOGUS zz1\nEOF\n)\nPORT=vis'],
+  ['key inside an expansion', 'creds', ') A_KEY="zz" ${V:-a #zz1}zz2$((1<<x))'],
+  ...['', '"'].map((quote) => [`open expansion before a joined line ${quote}`, 'a.sh', `A_KEY=${quote}\${\\\nuser:zz1\nPORT=vis`]),
+  ['quoted part in an open expansion', 'a.sh', 'A_KEY=${X "zz0\nb=zz1"\nPORT=vis'],
+  ['non-breaking space in a shell word', 'a.sh', 'A_KEY=\u00a0#zz0$(printf x)\nA_KEY=\u00a0#zz1\nA_KEY=a\u00a0#zz2\nPORT=vis'],
+  ...['.env', 'creds', 'a.sh'].map((file) => ['commented heredoc after a heredoc', file, 'A_KEY=$(cat <<EOF\nzz0\nEOF\n) # B_KEY=$(cat <<TAG\npart=zz1\nTAG\n)\nPORT=vis']),
+  ...['.env', 'creds', 'a.sh'].flatMap((file) => [
+    ['assignment that starts in an expansion', file, 'echo "${A_KEY:=zz0 $(x) #zz1}"\nPORT=vis'],
+    ...['', ' # note'].flatMap((note) => ['; ', ' '].map((gap) =>
+      [`key after a finished value${gap}${note}`, file, `A_KEY=$(cat <<EOF\nzz0\nEOF\n)${gap}B_KEY=-----BEGIN PRIVATE KEY-----${note}\nzz1\n-----END PRIVATE KEY-----\nPORT=vis`])),
+    ['quoted argument after a value', file, "A_KEY=$(cat <<EOF\nzz0\nEOF\n) printf 'literal B_KEY=$(cat <<TAG' # note\nPORT=vis"],
+    ['quoted heredoc sign before a note', file, "A_KEY=$(cat <<EOF\nzz0\nEOF\n)'literal B_KEY=$(cat <<TAG' # note\nPORT=vis"],
+    ['commented heredoc after a quoted one', file, "A_KEY=$(cat <<EOF\nzz0\nEOF\n)'literal B_KEY=$(cat <<TAG' # C_KEY=$(cat <<END\npart=zz1\nEND\n)\nPORT=vis"]
+  ]),
+  ...['B_KEY=zz0$(x', 'B_KEY="zz0$(x"', "B_KEY=it's$(zz0", 'B_KEY=$(zz0 $(x'].map((value) =>
+    [`many literal substitutions before a closed one: ${value}`, '.env', `${`${value}\n`.repeat(3000)}PORT=vis\nLIST=(a)\nMODE=vis`]),
+  ['many literal substitutions before a lone backtick', '.env', `${'B_KEY=zz0$(x\n'.repeat(3000)}PORT=vis\nLIST=(a)\nNOTE=vis\``],
+  ['heredoc after a quoted key on a joined line', 'a.sh', "A_KEY=foo \\\n'C_KEY='abc\nD_KEY=$(cat <<TAG\n'\nzz2\nTAG\n)\nPORT=vis"],
+  ['quoted key header on a joined line', 'a.sh', 'A_KEY=foo \\\n"C_KEY=-----BEGIN X \\\nfoo"\nPORT=vis'],
+  ['quote before a key on a joined line', '.env', 'A_KEY=foo \\\n\'C_KEY=\'abc\nD_KEY=$(cat <<TAG\n\'\nzz2\nTAG\n)\nPORT=vis'],
+  ['quote before a key on a joined line', 'creds', 'A_KEY=foo \\\n\'C_KEY=\'abc\nD_KEY=$(cat <<TAG\n\'\nzz2\nTAG\n)\nPORT=vis'],
+  ['quote before a key on a joined line', 'a.sh', 'A_KEY=foo \\\n\'C_KEY=\'abc\nD_KEY=$(cat <<TAG\n\'\nzz2\nTAG\n)\nPORT=vis'],
+  ['joined line that starts a substitution', '.env', 'A_KEY=x\\\nB_KEY=$(cat \nzz1)\nPORT=vis'],
+  ['joined line that starts a substitution', 'creds', 'A_KEY=x\\\nB_KEY=$(cat \nzz1)\nPORT=vis'],
+  ['joined line that starts a substitution', 'a.sh', 'A_KEY=x\\\nB_KEY=$(cat \nzz1)\nPORT=vis'],
+  ['quote before a key after an unclosed quote', '.env', 'A_KEY=f"oo \\\n\'C_KEY=\'abc\nD_KEY=$(cat <<TAG\n\'\nzz2\nTAG\n)\nPORT=vis'],
+  ['quoted key with a private key on a joined line', '.env', 'A_KEY=foo \\\n"B_KEY"=-----BEGIN PRIVATE KEY-----\nzz1\n-----END PRIVATE KEY-----\nPORT=vis'],
+  ['quoted key with a private key on a joined line', 'creds', 'A_KEY=foo \\\n"B_KEY"=-----BEGIN PRIVATE KEY-----\nzz1\n-----END PRIVATE KEY-----\nPORT=vis'],
+  ['quoted key with a private key on a joined line', 'a.sh', 'A_KEY=foo \\\n"B_KEY"=-----BEGIN PRIVATE KEY-----\nzz1\n-----END PRIVATE KEY-----\nPORT=vis'],
+  ['key with a digit with a private key on a joined line', '.env', 'A_KEY=foo \\\n2FA_SECRET=-----BEGIN PRIVATE KEY-----\nzz1\n-----END PRIVATE KEY-----\nPORT=vis'],
+  ['key with a digit with a private key on a joined line', 'creds', 'A_KEY=foo \\\n2FA_SECRET=-----BEGIN PRIVATE KEY-----\nzz1\n-----END PRIVATE KEY-----\nPORT=vis'],
+  ['key with a digit with a private key on a joined line', 'a.sh', 'A_KEY=foo \\\n2FA_SECRET=-----BEGIN PRIVATE KEY-----\nzz1\n-----END PRIVATE KEY-----\nPORT=vis'],
+  ['option with a private key on a joined line', '.env', 'A_KEY=foo \\\n--B_KEY=-----BEGIN PRIVATE KEY-----\nzz1\n-----END PRIVATE KEY-----\nPORT=vis'],
+  ['option with a private key on a joined line', 'creds', 'A_KEY=foo \\\n--B_KEY=-----BEGIN PRIVATE KEY-----\nzz1\n-----END PRIVATE KEY-----\nPORT=vis'],
+  ['option with a private key on a joined line', 'a.sh', 'A_KEY=foo \\\n--B_KEY=-----BEGIN PRIVATE KEY-----\nzz1\n-----END PRIVATE KEY-----\nPORT=vis'],
+  ['key in an open quote with a private key on a joined line', '.env', 'A_KEY=foo \\\n"B_KEY=-----BEGIN PRIVATE KEY-----\nzz1\n-----END PRIVATE KEY-----"\nPORT=vis'],
+  ['key in an open quote with a private key on a joined line', 'creds', 'A_KEY=foo \\\n"B_KEY=-----BEGIN PRIVATE KEY-----\nzz1\n-----END PRIVATE KEY-----"\nPORT=vis'],
+  ['key in an open quote with a private key on a joined line', 'a.sh', 'A_KEY=foo \\\n"B_KEY=-----BEGIN PRIVATE KEY-----\nzz1\n-----END PRIVATE KEY-----"\nPORT=vis'],
+  ['heredoc in a note right after a semicolon', '.env', 'A_KEY=$(cat <<EOF\nzz1\nEOF\n);# B_KEY=$(cat <<TAG\nzz2\nTAG\n)\nPORT=vis'],
+  ['heredoc in a note right after a semicolon', 'creds', 'A_KEY=$(cat <<EOF\nzz1\nEOF\n);# B_KEY=$(cat <<TAG\nzz2\nTAG\n)\nPORT=vis'],
+  ['heredoc in a note right after a semicolon', 'a.sh', 'A_KEY=$(cat <<EOF\nzz1\nEOF\n);# B_KEY=$(cat <<TAG\nzz2\nTAG\n)\nPORT=vis'],
+  ['note after a substitution on a joined line', '.env', 'A_KEY=zz0\\\n$(printf "zz1\nzz2") # vis\nPORT=vis'],
+  ['key on a middle joined line', 'a.sh', 'A_KEY=foo \\\n  B_KEY=-----BEGIN PRIVATE KEY----- \\\n  x\npart=zz1\n-----END PRIVATE KEY-----\nPORT=vis'],
+  ['key on a joined line', 'a.sh', 'A_KEY=foo \\\n  B_KEY=-----BEGIN PRIVATE KEY-----\nzz1\n-----END PRIVATE KEY-----\nPORT=vis'],
+  ['open expansion that ends the file', 'a.sh', 'A_KEY=${X "zz0\nb=zz1"'],
+  ['quoted lines after a substitution', '.env', 'A_KEY=$(x)"zz0\npart=zz1"\nPORT=vis'],
+  ['heredoc without end below its substitution', '.env', 'A_KEY=$(cat \\\n  - <<EOF\npart=zz1'],
+  ['many literal substitutions', '.env', `${'B_KEY=zz0$(x\n'.repeat(3000)}PORT=vis`],
+  ['commented heredoc in a substitution', '.env', 'A_KEY=$(cat <<EOF\nzz1\nEOF\n# B_KEY=$(cat <<BOGUS\n)\nPORT=vis'],
+  ['backslash before a YAML comment', 'a.yaml', 'password: zz1\\ # vis'],
+  ['comment after a non-breaking space', '.env', 'A_KEY=\u00a0# vis $(date)'],
+  ['joined word that goes on below', '.env', 'export MODE=vis A_KEY="zz0"$(x)\\\nzz1\nPORT=vis'],
+  ['value inside a guessed end', 'a.sh', "B_KEY=zz0 \\\n'part=x A_KEY=\"$(cat \\\nPORT=zz1\nzz2)"],
+  ['value after a lone quote', '.env', "B_KEY='\nexport A_KEY=it's zz0 \\\n  zz1\nPORT=vis"],
+  ['subshell in a subshell', 'a.sh', 'A_KEY=$( ( (echo zz0)\necho zz1))\nPORT=vis'],
+  ['negated extglob before a hash', 'a.sh', 'A_KEY=$(printf !(one|zz1)#tag)\nPORT=vis'],
+  ['two kinds of note', 'creds', 'A_KEY=$(printf zz1) // vis # vis\nPORT=vis'],
   ['shift before a line break', 'a.sh', 'A_KEY=$(echo $((1 << 2))\n)\nPORT=vis'],
   ['shift by a name', 'a.sh', 'A_KEY=$((1 << x))\necho vis\nB_KEY="$((1 << x))"\necho vis'],
   ['quoted heredoc sign', 'a.sh', 'A_KEY=$(echo "<<x"\n)\nPORT=vis\nB_KEY=$(echo "a << b" &&\n  echo zz1)\nPORT=vis'],
@@ -275,6 +380,46 @@ test('exclusions hold on shared lines, in collections and in block text', () => 
   ]) {
     const ranges = findSecretRanges(text, ['*KEY*', '*CREDENTIAL*'], ['PUBLIC*'], fileName);
     assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['zz1'], text);
+  }
+});
+
+test('deeply nested expansions are read in reasonable time', () => {
+  const started = Date.now();
+  findSecretRanges(`A_KEY=${'${a'.repeat(40000)}"${'\n'.repeat(40000)}`, ['*KEY*'], [], 'a.sh');
+  findSecretRanges(`A_KEY=${'`$('.repeat(2)}${'${a'.repeat(40000)}${'\n<<x'.repeat(40000)}`, ['*KEY*'], [], 'a.sh');
+  assert.ok(Date.now() - started < 2000);
+});
+
+test('a note after a substitution leaves its quotes visible', () => {
+  for (const fileName of ['.env', 'creds', 'a.sh']) {
+    for (const note of ['# note', '# << note']) {
+      const text = `A_KEY="$(date)" ${note}`;
+      const ranges = findSecretRanges(text, ['*KEY*'], [], fileName);
+      assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['$(date)']);
+    }
+  }
+});
+
+test('an excluded key after a substitution stays visible if the end of the value is certain', () => {
+  for (const fileName of ['.env', 'creds', 'a.sh']) {
+    for (const start of ['', 'export MODE=vis ']) {
+      const masked = (value) => {
+        const text = `${start}A_KEY=${value} PUBLIC_KEY=vis`;
+        const ranges = findSecretRanges(text, ['*KEY*'], ['PUBLIC*'], fileName);
+        return ranges.map((range) => text.slice(range.start, range.end)).join();
+      };
+      assert.equal(masked('"$(date)"'), '$(date)');
+      assert.equal(masked('"$(printf "one #two")"'), '$(printf "one #two")');
+      assert.equal(masked('"$(date)"${VAR:-one two}'), '"$(date)"${VAR:-one two}');
+    }
+  }
+});
+
+test('an excluded key after joined quotes stays visible', () => {
+  for (const start of ['', 'export MODE=dev ']) {
+    const text = `${start}A_KEY="first""second" PUBLIC_KEY=shown`;
+    const ranges = findSecretRanges(text, ['*KEY*'], ['PUBLIC*'], '.env');
+    assert.deepEqual(ranges.map((range) => text.slice(range.start, range.end)), ['first""second']);
   }
 });
 
