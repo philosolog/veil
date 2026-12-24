@@ -186,6 +186,9 @@ const MASKING_CASES = [
   ['literal heredoc mark', 'a.sh', 'A_KEY="zz0 <<MARKER\npart=zz1\nend"\nPORT=vis'],
   ['heredoc hyphen', 'a.sh', 'A_KEY=$(cat <<EOF-TEXT\npart=zz1)\nq=zz2\nEOF-TEXT\n)\nPORT=vis'],
   ['json array escape', 'creds', '["a\\"b",{"credentials":{"login":"zz1"}}]'],
+  ['heredoc spaced mark', 'a.sh', "A_KEY=$(cat <<'END MARKER'\nzz1)\nzz2\nEND MARKER\n)\nPORT=vis"],
+  ['here-strings first', 'a.sh', `A_KEY=$(${'cat <<<x;'.repeat(60)})\nB_KEY=$(cat <<EOF\nzz1)\nzz2\nEOF\n)\nPORT=vis`],
+  ['doubled quote, no extension', 'creds', "x: [API_KEY='zz1''zz2']\nname: vis"],
   ['unicode key', '.env', 'clé_KEY=zz1'],
 ];
 
@@ -256,6 +259,7 @@ test('long lines and hostile patterns do not stall scanning', () => {
   findSecretRanges(`{${'"key":"a",'.repeat(50000)}"n":1}`, DEFAULT_KEYS, [], 'a.json');
   findSecretRanges(`{"a"${' // x'.repeat(5000)}\n${'/* * */ '.repeat(5000)}`, DEFAULT_KEYS, [], 'a.json');
   findSecretRanges(`A_KEY="$(${'<<X '.repeat(20000)}`, DEFAULT_KEYS, [], 'a.sh');
+  findSecretRanges(`x: [${'a=b, '.repeat(50000)}c]`, DEFAULT_KEYS, [], 'a.yaml');
   findSecretRanges('A_KEY=a '.repeat(20000), DEFAULT_KEYS, [], '.env');
   assert.ok(Date.now() - started < 10000);
 });

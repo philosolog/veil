@@ -261,7 +261,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     for (let index = from; index < text.length; index += 1) {
       if (escapes && text[index] === '\\') {
         index += 1;
-      } else if (format === 'yaml' && quote === "'" && text.startsWith("''", index)) {
+      } else if ((format === 'yaml' || format === 'unknown') && quote === "'" && text.startsWith("''", index)) {
         // YAML writes a quote inside single quotes as two.
         index += 1;
       } else if (text.startsWith(quote, index)) {
@@ -367,9 +367,9 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
           // An item such as KEY=value or KEY="a value", up to its closing quote or the next item.
           const opening = /^[^=]*=(["'])/.exec(word);
           const close = opening ? closingQuote(start + opening[0].length, opening[1], opening[1] === '"') : -1;
-          const itemEnd = close === -1
-            ? start + /^[^,{}[\]\r\n]*/.exec(text.slice(start, endOfLine(start)))[0].length
-            : close + 1;
+          const item = /[^,{}[\]\r\n]*/y;
+          item.lastIndex = start;
+          const itemEnd = close === -1 ? start + item.exec(text)[0].length : close + 1;
           scanAssignments(start, text.slice(start, itemEnd), false);
           token.lastIndex = Math.max(token.lastIndex, itemEnd);
         }
@@ -485,14 +485,14 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     let substitution = false;
     for (let at = from; at < text.length; at += 1) {
       const char = text[at];
-      if (char === '<' && text[at + 1] === '<' && quote !== "'"
+      if (char === '<' && text[at + 1] === '<' && text[at + 2] !== '<' && text[at - 1] !== '<' && quote !== "'"
         && (substitution || depth > 0) && heredocsUnclosed < 50) {
         // The text of a here-document is not shell syntax.
-        const heredoc = /<<-?[ \t]*["']?([^\s"'\\;&|<>()]+)["']?[^\r\n]*/y;
+        const heredoc = /<<-?[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)'|([^\s"'\\;&|<>()]+))[^\r\n]*/y;
         heredoc.lastIndex = at;
         const opening = heredoc.exec(text);
         if (opening) {
-          const terminator = new RegExp(`[\\r\\n][ \\t]*${opening[1].replace(/[^\w]/g, '\\$&')}(?=[ \\t]*(?:[\\r\\n)]|$))`, 'g');
+          const terminator = new RegExp(`[\\r\\n][ \\t]*${(opening[1] || opening[2] || opening[3]).replace(/[^\w]/g, '\\$&')}(?=[ \\t]*(?:[\\r\\n)]|$))`, 'g');
           terminator.lastIndex = heredoc.lastIndex;
           if (terminator.test(text)) {
             at = terminator.lastIndex - 1;
