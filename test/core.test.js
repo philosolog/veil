@@ -237,6 +237,14 @@ const MASKING_CASES = [
   ['plus signs in arithmetic', 'a.sh', 'A_KEY=$(echo $((1+2+3))\nprintf zz1\n)\nPORT=vis'],
   ['hash after a substitution', 'a.sh', 'A_KEY=$(printf zz0)#"zz1\nzz2"\nPORT=vis'],
   ['shift after a quoted word', 'a.sh', "A_KEY=$(( $(printf '%s' 2) << 3 ))\nPORT=vis\nB_KEY=\"zz1\n3\nzz2\"\nPORT=vis"],
+  ['comment after a subshell', 'a.sh', 'A_KEY=$( (echo hi)# note )\n  printf zz1\n)\nPORT=vis'],
+  ...['.env', 'creds'].flatMap((file) => [
+    ['heredoc below a comment', file, 'A_KEY="$( # note\n  cat <<EOF\npart="zz0"\nzz1\nEOF\n)"\nPORT=vis'],
+    ['heredoc below a command', file, 'A_KEY="$(echo; cat \\\n  <<EOF\npart="zz0"\nzz1\nEOF\n)"\nPORT=vis'],
+    ['note with <<', file, 'A_KEY=$(printf zz1) # << vis\nPORT=vis']
+  ]),
+  ...['.env', 'creds', 'a.sh'].map((file) =>
+    ['second value with joined quotes', file, 'export MODE=vis A_KEY="zz0""$(cat <<EOF\nzz1\nEOF\n)"\nPORT=vis']),
   ['shift before a line break', 'a.sh', 'A_KEY=$(echo $((1 << 2))\n)\nPORT=vis'],
   ['shift by a name', 'a.sh', 'A_KEY=$((1 << x))\necho vis\nB_KEY="$((1 << x))"\necho vis'],
   ['quoted heredoc sign', 'a.sh', 'A_KEY=$(echo "<<x"\n)\nPORT=vis\nB_KEY=$(echo "a << b" &&\n  echo zz1)\nPORT=vis'],
