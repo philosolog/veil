@@ -199,12 +199,18 @@ const MASKING_CASES = [
     [`heredoc mark while typing: ${mark}`, 'a.sh', `A_KEY=$(cat <<${mark}\npart=zz1)\n\npart=zz2\nEOF\n)`],
     [`quoted heredoc mark while typing: ${mark}`, 'a.sh', `A_KEY="$(cat <<${mark}\npart=zz1)"\n\npart=zz2\nEOF\n)"`]
   ]),
-  ['literal final quotes', 'creds', "A_KEY='zz1''\nPORT=vis\nLABEL='vis'"],
+  ['joined quotes, no extension', 'creds', "A_KEY='zz1''\npart=zz2\nzz3'\nPORT=vis"],
   ['yaml final quotes, no extension', 'creds', "password: 'zz1''\n  zz2'\nname: vis"],
   ['yaml flow after json-like list', 'creds', '["a\\"b",\n{password: https://zz1/p?q=zz2, name: vis}]'],
   ['json neighbour comments', 'a.jsonc', '{"name" /* API_KEY=zz1 */ /* vis */ : "vis"}'],
   ['yaml flow stray item quote', 'a.yaml', 'x: [LABEL="vis, {"password":zz1}, two"]'],
-  ['yaml backtick comment', 'a.yaml', 'password: zz1`zz2 # vis\ntoken: `zz3 #zz4`'],
+  ['yaml script backtick', 'a.yaml', 'run: |\n  API_KEY=zz1`printf %s ${VAR:-one #zz2}`\nname: vis'],
+  ['heredoc mark with a quote', 'a.sh', `A_KEY=$(cat <<'END"TAG'\nzz1\nENDTAG\n)\npart=zz2\nEND"TAG\n)\nPORT=vis`],
+  ['heredoc without end after bracket', 'a.sh', 'A_KEY=$(cat <<EOF)\nzz1\npart=zz2\n  EOF'],
+  ['heredoc sign ends the file', 'a.sh', 'A_KEY="$(cat\npart=zz1)<<EOF"'],
+  ['shift before a line break', 'a.sh', 'A_KEY=$(echo $((1 << 2))\n)\nPORT=vis'],
+  ['shift by a name', 'a.sh', 'A_KEY=$((1 << x))\necho vis\nB_KEY="$((1 << x))"\necho vis'],
+  ['quoted heredoc sign', 'a.sh', 'A_KEY=$(echo "<<x"\n)\nPORT=vis\nB_KEY=$(echo "a << b" &&\n  echo zz1)\nPORT=vis'],
   ['unicode key', '.env', 'clé_KEY=zz1'],
 ];
 

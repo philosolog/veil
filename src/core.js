@@ -150,7 +150,7 @@ function findInlineComment(value, format, afterSpace) {
       }
       continue;
     }
-    if (char === '"' || char === "'" || (char === '`' && (format !== 'yaml' || index === 0))) {
+    if (char === '"' || char === "'" || char === '`') {
       quote = char;
       continue;
     }
@@ -492,9 +492,15 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     return lines[last].start + lines[last].text.length;
   }
 
+  // Whether << is inside (( )) on its line, where it shifts a number.
+  function isShift(at) {
+    const before = text.slice(Math.max(0, at - 200), at);
+    return before.lastIndexOf('((') > Math.max(before.lastIndexOf('))'), before.lastIndexOf('\n'))
+      && /^[^\r\n]*\)\)/.test(text.slice(at, at + 200));
+  }
+
   // End of a shell word list: a line break outside quotes and parentheses, not escaped.
   let shellUnclosed = 0;
-  let heredocsUnclosed = 0;
   function shellValueEnd(from) {
     let quote = '';
     let depth = 0;
@@ -507,22 +513,19 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         for (const { tabs, mark } of pending.splice(0)) {
           const terminator = new RegExp(`[\\r\\n]${tabs ? '\\t*' : ''}${mark.replace(/[^\w]/g, '\\$&')}(?=[\\r\\n)]|$)`, 'g');
           terminator.lastIndex = at;
-          if (mark && heredocsUnclosed < 50 && terminator.test(text)) {
-            at = terminator.lastIndex;
-          } else if (quote || depth > 0) {
+          if (!mark || !terminator.test(text)) {
             // No such line, for example while the mark is typed: nothing tells where the text ends.
             return text.length;
-          } else {
-            heredocsUnclosed += 1;
           }
+          at = terminator.lastIndex;
         }
         at -= 1;
       } else if (char === '<' && text[at + 1] === '<' && text[at + 2] !== '<' && text[at - 1] !== '<' && quote !== "'"
-        && (substitution || depth > 0)) {
+        && (substitution || (depth > 0 && quote !== '"')) && !isShift(at)) {
         const heredoc = /<<(-?)[ \t]*((?:"[^"\r\n]*"?|'[^'\r\n]*'?|\\.|[^\s"'\\;&|<>()])*)/y;
         heredoc.lastIndex = at;
         const [opening, tabs, mark] = heredoc.exec(text);
-        pending.push({ tabs, mark: mark.replace(/["'\\]/g, '') });
+        pending.push({ tabs, mark: mark.replace(/"([^"]*)"?|'([^']*)'?|\\(.)/g, '$1$2$3') });
         at += opening.length - 1;
       } else if (char === '\\' && quote !== "'") {
         at += text.startsWith('\r\n', at + 1) ? 2 : 1;
@@ -541,7 +544,7 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
         return at;
       }
     }
-    return quote || depth > 0 ? -1 : text.length;
+    return pending.length === 0 && (quote || depth > 0) ? -1 : text.length;
   }
 
   // Where the value that starts at `from` on line `index` ends, which may be on a later line.
@@ -562,10 +565,6 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     const triple = /^(?:"""|''')/.exec(raw);
     const quote = triple ? triple[0] : /^["'`]/.exec(raw)?.[0];
     if (quote && format !== 'properties') {
-      if (format === 'unknown' && /^'[^']*''\s*$/.test(raw)) {
-        // YAML continues after a doubled quote, .properties files do not.
-        return unclosedEnd(index);
-      }
       const escapes = quote[0] === '"' || (!triple && format !== 'yaml' && format !== 'toml');
       const close = closingQuote(from + quote.length, quote, escapes);
       if (close !== -1) {
