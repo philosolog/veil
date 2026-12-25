@@ -135,8 +135,8 @@ function findInlineComment(value, format, afterSpace) {
   // Only a shell escapes a space outside quotes.
   const shellEscapes = ['env', 'unknown', 'shell'].includes(format);
   let escapedAt = -1;
-  // A shell word may contain a non-breaking space.
-  const space = format === 'shell' ? /[ \t]/ : /\s/;
+  // A shell word or a YAML value may contain a non-breaking space.
+  const space = ['shell', 'yaml', 'unknown'].includes(format) ? /[ \t]/ : /\s/;
 
   for (let index = 0; index < value.length; index += 1) {
     const char = value[index];
@@ -225,6 +225,9 @@ const VALUE_BELOW = /^(?:[&!]\S*(?:\s+|$))*(?:#.*|[|>][-+\d]*\s*(?:#.*)?)?$/;
 // A command substitution that likely has a here-document: on this line or the next.
 const HEREDOC = /(?:(?<!(?:^|[^\\])\\)\$\(|`).*<<|\$\(\s*$/;
 const BLOCK_SCALAR = /^(?:[&!]\S*\s+)*[|>]/;
+const TAGS = /^(?:[&!]\S*[ \t]+)*/;
+// A YAML key and its colon, which a space or the end of the line follows. In a:b and 'a: b' the colon is text.
+const ENTRY = /^(?:[&!]\S*[ \t]+)*(?:"(?:\\.|[^"\\])*"[ \t]*|'(?:''|[^'])*'[ \t]*|[^"'\s#:&!?[{](?:(?![ \t]#).)*?):(?=[ \t]|$)\s*/;
 
 function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fileName = '') {
   const format = detectFormat(fileName, text);
@@ -293,24 +296,36 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
   }
 
   // Reads one or more JSON values, or a YAML/TOML flow collection, masking the scalars of matching
-  // keys. Returns the end of the collection, or -1 if it is never closed.
-  function scanCollection(from, forced, forcedKey) {
+  // keys. Returns the end of the collection, or -1 if it is never closed. If it is commented out, the
+  // # that starts each line is skipped.
+  function scanCollection(from, forced, forcedKey, commented = false) {
     const json = format === 'json';
     const token = json
       ? /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\(?:\r\n|[\s\S])|[^"\\\r\n])*"?|'(?:\\(?:\r\n|[\s\S])|[^'\\\r\n])*'?|[{}[\],:]|(?:[^\s{}[\],:"'/]|\/(?![/*]))+/g
       : format === 'toml'
         ? /#[^\r\n]*|"""|'''|["'{}[\],=]|:(?=[\s"'{[]|$)|(?:[^\s{}[\],:="']|:(?=[^\s"'{[]))(?:[^\s{}[\],:=]|:(?=[^\s"'{[]))*/g
-        : /#[^\r\n]*|"""|'''|["'{}[\],]|:(?=[\s"'{[]|$)|(?:[^\s{}[\],:"']|:(?=[^\s"'{[]))(?:[^\s{}[\],:]|:(?=[^\s"'{[]))*/g;
+        : /(?<=[ \t\r\n])#[^\r\n]*|"""|'''|["'{}[\],]|:(?=[\s"'{[]|$)|(?:[^\s{}[\],:"']|:(?=[^\s"'{[]))(?:[^\s{}[\],:]|:(?=[^\s"'{[]))*/g;
     const stack = [];
     let current = { rule: forced, key: forcedKey, value: forced, valueKey: forcedKey };
+    // Up to here a plain value is masked already.
+    let plainUntil = 0;
     token.lastIndex = from;
 
     for (let match = token.exec(text); match; match = token.exec(text)) {
       const word = match[0];
       const start = match.index;
 
-      if (json ? /^\/[/*]/.test(word) : word[0] === '#') {
-        scanComment(start, word);
+      // In YAML a # right after other text is part of it.
+      if (json ? /^\/[/*]/.test(word) : word[0] === '#' && (!colonNests || /[ \t\r\n]/.test(text[start - 1]))) {
+        let before = start;
+        while (commented && /[ \t]/.test(text[before - 1])) {
+          before -= 1;
+        }
+        if (commented && /[\r\n]/.test(text[before - 1])) {
+          token.lastIndex = start + /^#+/.exec(word)[0].length;
+        } else {
+          scanComment(start, word);
+        }
       } else if (word === '{' || word === '[') {
         stack.push(current);
         current = { rule: current.value, key: current.valueKey, value: current.value, valueKey: current.valueKey };
@@ -361,6 +376,8 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
           separator = /\s*:/y;
         }
         separator.lastIndex = token.lastIndex;
+        const textColon = /[ \t]*:[^ \t\r\n[\]{},]/y;
+        textColon.lastIndex = token.lastIndex;
         if (json && !quote && current.value && /:[ \t]?$/.test(text.slice(Math.max(from, start - 2), start))
           && text[token.lastIndex] === ':') {
           // Not JSON: a word right after a colon is a value, such as https://host in YAML.
@@ -368,6 +385,14 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
           rest.lastIndex = start;
           mask(start, start + rest.exec(text)[0].length, current.valueKey);
           token.lastIndex = rest.lastIndex;
+        } else if (colonNests && !quote && current.value && textColon.test(text)) {
+          // YAML reads a:"b":c as one value.
+          if (start >= plainUntil) {
+            const rest = /(?:(?![ \t]#)[^,[\]{}\r\n])+/y;
+            rest.lastIndex = start;
+            plainUntil = start + rest.exec(text)[0].length;
+            mask(start, plainUntil, current.valueKey);
+          }
         } else if (separator.test(text)) {
           const key = text.slice(innerStart, innerEnd).replace(
             /\\(?:u([\da-f]{4})|x([\da-f]{2})|([\s\S]))/gi,
@@ -410,6 +435,16 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     const lineBreak = /[\r\n]|$/g;
     lineBreak.lastIndex = offset;
     return lineBreak.exec(text).index;
+  }
+
+  // The rest of the line after a collection. Only a comma or a comment is not part of its value.
+  function scanTail(from, rule, key) {
+    const tail = text.slice(from, endOfLine(from));
+    scanAssignments(from, tail, false);
+    const end = findInlineComment(tail, format, format === 'toml');
+    if (rule && !/^\s*,?\s*$/.test(tail.slice(0, end))) {
+      mask(from, from + end, key);
+    }
   }
 
   function excludedNext(rest) {
@@ -872,30 +907,52 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
     }
 
     const enclosing = scope || table;
-    const itemStart = /^(?:-\s+)*/.exec(content)[0].length + indent;
-    if (scope?.rule && !commented && /[[{]/.test(line[itemStart]) && unclosedCollections < 50) {
-      const end = scanCollection(start + itemStart, true, scope.key);
+    const itemStart = /^(?:-[ \t]+)*/.exec(content)[0].length + indent;
+    const item = line.slice(itemStart);
+    const nodeStart = itemStart + TAGS.exec(item)[0].length;
+    if (scope?.rule && !commented && /[[{]/.test(line[nodeStart]) && unclosedCollections < 50) {
+      const end = scanCollection(start + nodeStart, true, scope.key);
       if (end !== -1) {
         skipUntil = end;
-        scanAssignments(end, text.slice(end, Math.max(end, start + line.length)), false);
+        scanTail(end, true, scope.key);
         continue;
       }
       unclosedCollections += 1;
     }
-    const spanCount = spans.length;
+    let spanCount = spans.length;
     const first = scanAssignments(start, line, enclosing?.rule, enclosing?.key);
-    if (!first) {
-      const note = commented && !scope?.commented && !/^-\s/.test(content);
-      if (scope?.rule && !note) {
-        const bounds = valueBounds(line.slice(itemStart), format);
-        if (bounds && !/^-?$/.test(content.trim())) {
-          mask(start + itemStart + bounds.start, start + itemStart + bounds.end, scope.key);
-          const { end } = continuationEnd(index, start + itemStart, line.slice(itemStart));
-          if (end > start + line.length) {
-            mask(start + itemStart + bounds.start, end, scope.key);
-          }
+    const note = commented && !scope?.commented && !/^-\s/.test(content);
+    const entry = ENTRY.exec(item);
+    let literal = false;
+    if (scope?.rule && !note && !(entry && first?.valueStart === itemStart + entry[0].length)) {
+      // Not a key that was read above, so all of it is the value.
+      const bounds = valueBounds(item, format);
+      if (bounds && !/^-?$/.test(content.trim())) {
+        const value = entry ? item.slice(entry[0].length) : item;
+        const from = line.length - value.length + TAGS.exec(value)[0].length;
+        const { end } = continuationEnd(index, start + from, line.slice(from));
+        mask(start + itemStart + bounds.start, start + itemStart + bounds.end, scope.key);
+        if (end > start + line.length) {
+          mask(start + itemStart + bounds.start, end, scope.key);
+        }
+        const block = BLOCK_SCALAR.test(value);
+        literal = block || !VALUE_BELOW.test(value);
+        if (literal) {
+          // Deeper lines belong to it, and a block without a dash goes on as far as its parent does.
+          const dash = line.lastIndexOf('-', itemStart - 1);
+          const plainIndent = block ? scope.indent : indent;
+          scopes.push({
+            indent: entry ? itemStart : dash === -1 ? plainIndent : dash,
+            commented,
+            rule: true,
+            key: scope.key,
+            scalar: true
+          });
         }
       }
+      spanCount = spans.length;
+    }
+    if (!first) {
       continue;
     }
 
@@ -905,18 +962,24 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
       && (format === 'toml' || (first.colon && colonNests))) {
       const lineEnd = start + line.length;
       const lineSpans = spans.splice(spanCount);
-      const end = scanCollection(valueStart + first.raw.search(/[[{]/), first.rule, first.key);
+      const end = scanCollection(valueStart + first.raw.search(/[[{]/), first.rule, first.key, commented);
       unclosedCollections += end === -1 ? 1 : 0;
-      skipUntil = Math.max(end, 0);
-      if (end === -1 || (end > lineEnd && !first.rule)) {
+      if (commented && (end === -1 || /[\r\n][ \t]*[^\s#]/.test(text.slice(lineEnd, end)))) {
+        // Not closed inside the comment, so its lines are read one by one.
+        spans.length = spanCount;
         spans.push(...lineSpans);
-      } else if (end <= lineEnd) {
-        scanAssignments(end, text.slice(end, lineEnd), false);
+      } else {
+        skipUntil = Math.max(end, 0);
+        if (end === -1 || (end > lineEnd && !first.rule)) {
+          spans.push(...lineSpans);
+        } else {
+          scanTail(end, first.rule, first.key);
+        }
+        continue;
       }
-      continue;
     }
 
-    if (first.colon && colonNests) {
+    if (first.colon && colonNests && !literal) {
       const below = VALUE_BELOW.test(first.raw);
       // A plain or quoted value continues on deeper lines, so those are masked like a block scalar.
       if (below || first.rule) {
