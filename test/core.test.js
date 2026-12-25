@@ -359,6 +359,7 @@ const MASKING_CASES = [
     ['commented list that stays open', "# tokens: [\n#   'zz1: zz2',\nname: vis\nx: [vis]"],
     ['before a note with a colon', 'tokens:\n  - zz1 # vis: note\nname: vis'],
     ['non-breaking space', 'tokens:\n  - zz1:\u00a0zz2\nname: vis'],
+    ['# after a non-breaking space', 'tokens:\n  - zz1\u00a0#zz2\n  - [zz3]\u00a0#zz4\ntoken: [zz5\u00a0#zz6,#zz7, zz8] # vis\npassword: zz9\u00a0#zz0\nname: vis'],
     ['block text', 'tokens:\n  - |\n    zz1: zz2\n  - !t >2-  # vis\n   zz3: zz4\n  - - |\n     zz5: zz6\nname: vis'],
     ['block text below', 'token:\n    |\n  zz1: zz2\nname: vis'],
     ['several lines', "tokens:\n  - 'zz1: zz2\n    zz3: zz4'\n  - zz5:zz6\n    zz7: zz8\nname: vis"],
@@ -493,6 +494,7 @@ test('long lines and hostile patterns do not stall scanning', () => {
   findSecretRanges('A_KEY=$((1<<x))\n'.repeat(20000), DEFAULT_KEYS, [], 'a.sh');
   findSecretRanges(`x: [${'a="b, '.repeat(20000)}c]`, DEFAULT_KEYS, [], 'a.yaml');
   findSecretRanges(`x: [${'a=b, '.repeat(50000)}c]`, DEFAULT_KEYS, [], 'a.yaml');
+  findSecretRanges(`keys: [${'a :"b" '.repeat(100000)}]`, DEFAULT_KEYS, [], 'a.yaml');
   findSecretRanges('A_KEY=a '.repeat(20000), DEFAULT_KEYS, [], '.env');
   assert.ok(Date.now() - started < 10000);
 });

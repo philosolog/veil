@@ -135,8 +135,8 @@ function findInlineComment(value, format, afterSpace) {
   // Only a shell escapes a space outside quotes.
   const shellEscapes = ['env', 'unknown', 'shell'].includes(format);
   let escapedAt = -1;
-  // A shell word may contain a non-breaking space.
-  const space = format === 'shell' ? /[ \t]/ : /\s/;
+  // A shell word or a YAML value may contain a non-breaking space.
+  const space = ['shell', 'yaml', 'unknown'].includes(format) ? /[ \t]/ : /\s/;
 
   for (let index = 0; index < value.length; index += 1) {
     const char = value[index];
@@ -304,16 +304,19 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
       ? /\/\/[^\r\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:\\(?:\r\n|[\s\S])|[^"\\\r\n])*"?|'(?:\\(?:\r\n|[\s\S])|[^'\\\r\n])*'?|[{}[\],:]|(?:[^\s{}[\],:"'/]|\/(?![/*]))+/g
       : format === 'toml'
         ? /#[^\r\n]*|"""|'''|["'{}[\],=]|:(?=[\s"'{[]|$)|(?:[^\s{}[\],:="']|:(?=[^\s"'{[]))(?:[^\s{}[\],:=]|:(?=[^\s"'{[]))*/g
-        : /#[^\r\n]*|"""|'''|["'{}[\],]|:(?=[\s"'{[]|$)|(?:[^\s{}[\],:"']|:(?=[^\s"'{[]))(?:[^\s{}[\],:]|:(?=[^\s"'{[]))*/g;
+        : /(?<=[ \t\r\n])#[^\r\n]*|"""|'''|["'{}[\],]|:(?=[\s"'{[]|$)|(?:[^\s{}[\],:"']|:(?=[^\s"'{[]))(?:[^\s{}[\],:]|:(?=[^\s"'{[]))*/g;
     const stack = [];
     let current = { rule: forced, key: forcedKey, value: forced, valueKey: forcedKey };
+    // Up to here a plain value is masked already.
+    let plainUntil = 0;
     token.lastIndex = from;
 
     for (let match = token.exec(text); match; match = token.exec(text)) {
       const word = match[0];
       const start = match.index;
 
-      if (json ? /^\/[/*]/.test(word) : word[0] === '#') {
+      // In YAML a # right after other text is part of it.
+      if (json ? /^\/[/*]/.test(word) : word[0] === '#' && (!colonNests || /[ \t\r\n]/.test(text[start - 1]))) {
         let before = start;
         while (commented && /[ \t]/.test(text[before - 1])) {
           before -= 1;
@@ -384,9 +387,12 @@ function findSecretRanges(text, includeKeyPatterns, excludeKeyPatterns = [], fil
           token.lastIndex = rest.lastIndex;
         } else if (colonNests && !quote && current.value && textColon.test(text)) {
           // YAML reads a:"b":c as one value.
-          const rest = /(?:(?![ \t]#)[^,[\]{}\r\n])+/y;
-          rest.lastIndex = start;
-          mask(start, start + rest.exec(text)[0].length, current.valueKey);
+          if (start >= plainUntil) {
+            const rest = /(?:(?![ \t]#)[^,[\]{}\r\n])+/y;
+            rest.lastIndex = start;
+            plainUntil = start + rest.exec(text)[0].length;
+            mask(start, plainUntil, current.valueKey);
+          }
         } else if (separator.test(text)) {
           const key = text.slice(innerStart, innerEnd).replace(
             /\\(?:u([\da-f]{4})|x([\da-f]{2})|([\s\S]))/gi,
